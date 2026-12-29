@@ -248,6 +248,58 @@ fn main() -> Result<()> {
 }
 ```
 
+### Zero-Dependency Foreign Language Wrappers (Python, R & Stata)
+
+Economics and finance researchers can invoke the compiled `windsolar` binary (`windsolar-cli`, zero additional Rust crates) directly from Python, R, or Stata. Each wrapper locates `target/release/windsolar` automatically (respecting `WINDSOLAR_BIN`, `CARGO_TARGET_DIR`, repo/CWD paths, and `PATH`), marshals tabular data through temporary CSV files, and parses the exact IEEE-754 JSON responses back into native structures.
+
+- **Python ([`wrappers/python/windsolar_py.py`](wrappers/python/windsolar_py.py)):** Automatic CSV/JSON marshaling for CSV paths, dicts of NumPy arrays, structured arrays, or DataFrames, returning typed dataclasses with `numpy.ndarray` fields (`npv_quantiles`, `site_matrix`, `params`, `std_errors`).
+  ```python
+  import sys
+  sys.path.insert(0, "wrappers/python")
+  import windsolar_py as ws
+
+  est = ws.estimate("benchmarks/data/parity.csv", reps=500, horizon=30, block_hours=168)
+  print(est.fleet_capture_price_usd_mwh, est.npv_quantiles / 1e6)  # NumPy [P50, P90, P99] ($M)
+  wb = ws.weibull_mle("benchmarks/data/parity.csv", col="wind_speed_m_s")
+  print(wb.params, wb.std_errors)  # NumPy [k, c] and observed Fisher SEs
+  ```
+  Run the built-in example or doctests directly:
+  ```bash
+  python3 wrappers/python/windsolar_py.py
+  python3 -m doctest -v wrappers/python/windsolar_py.py
+  ```
+
+- **R ([`wrappers/r/windsolar.R`](wrappers/r/windsolar.R)):** Marshals `data.frame`/`data.table` inputs via `data.table::fwrite()` and parses JSON with zero mandatory CRAN JSON dependencies (`jsonlite` optional), returning tidy S3 lists and `data.frame` tables (`$summary`, `$sites`, `$npv_quantiles`, `$coef`, `$se`).
+  ```r
+  source("wrappers/r/windsolar.R")
+
+  est <- windsolar_estimate("benchmarks/data/parity.csv", reps = 500L, horizon = 30L)
+  print(est)
+  est$summary
+  est$sites
+
+  wb <- windsolar_weibull_mle(rweibull(8760L, shape = 2.15, scale = 7.8))
+  wb$summary
+  ```
+
+- **Stata ([`wrappers/stata/windsolar.ado`](wrappers/stata/windsolar.ado)):** Native `eclass` `.ado` command marshaling in-memory datasets (`[if] [in]`) via temporary CSV + `shell`, parsing JSON in built-in Mata (zero SSC packages), and storing results in both `e()` and `r()` scalars (plus `e(b)`/`e(V)` for `ereturn display` in Weibull mode and `e(sites)` matrix for panels with `<= 16` sites).
+  ```stata
+  adopath + "wrappers/stata"
+
+  * Full hourly panel from memory or CSV (stores e(fleet_cf), e(capture_price), e(npv_p50/p90/p99), ...)
+  import delimited "benchmarks/data/parity.csv", clear
+  windsolar, reps(500) horizon(30) blockhours(168)
+  display e(capture_price) "  " e(npv_p90) "  " r(npv_p90)
+
+  * 2-parameter Weibull MLE with Fisher SEs (posts e(b), e(V), e(ll), e(aic), e(bic))
+  windsolar wind_speed_m_s, subcmd(weibull)
+
+  * Single-hour solar physics, wake array factor, or built-in 4-site hybrid demo
+  windsolar, subcmd(solar) lat(33.45) lon(-112.07) doy(172) hour(19.5) ghi(900)
+  windsolar, subcmd(wake) turbines(16) spacing(7.0) speed(8.5) dir(270)
+  windsolar, subcmd(demo)
+  ```
+
 ---
 
 ## 5. Numerical Parity & Verification
