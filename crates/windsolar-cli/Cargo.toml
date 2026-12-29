@@ -1,0 +1,15 @@
+[package]
+name = "windsolar-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Zero-dependency command-line interface for windsolar-core renewable physics and revenue risk modeling."
+
+[[bin]]
+name = "windsolar"
+path = "src/main.rs"
+
+[dependencies]
+windsolar-core = { path = "../windsolar-core" }

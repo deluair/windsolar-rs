@@ -1,0 +1,15 @@
+[workspace]
+members = ["crates/windsolar-core", "crates/windsolar-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Md Deluair Hossen"]
+repository = "https://github.com/deluair/windsolar-rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

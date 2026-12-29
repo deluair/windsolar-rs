@@ -1,0 +1,10 @@
+[package]
+name = "windsolar-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Core pure-Rust library for solar/wind resource physics, Weibull MLE, Jensen wake modeling, and merchant renewable revenue risk."
+
+[dependencies]
