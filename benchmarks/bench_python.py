@@ -1239,6 +1239,8 @@ def main() -> None:
             }
         )
         out["scale"] = scale_res
+        out["scale_ms_median"] = float(scale_res["median_e2e_ms"])
+        out["scale_compute_ms_median"] = float(scale_res["median_compute_ms"])
 
     out["peak_rss_mb"] = peak_rss_mb()
 

@@ -324,6 +324,385 @@ pub struct DenseMatrix {
     data: Vec<f64>,
 }
 
+/// Threshold dimension above which dense matrix multiplication, Cholesky,
+/// LU, and Householder QR automatically dispatch to L1/L2 cache-blocked algorithms.
+const DENSE_BLOCK_THRESHOLD: usize = 64;
+
+/// Cache-blocking tile sizes tuned for 32 KiB L1d / 512 KiB L2 caches.
+const GEMM_MC: usize = 64;
+const GEMM_KC: usize = 64;
+const GEMM_NC: usize = 64;
+const CHOL_NB: usize = 64;
+const LU_NB: usize = 64;
+const QR_NB: usize = 32;
+
+/// Reusable pre-allocated scratch workspace for zero-allocation dense linear
+/// algebra (`matmul_into_with_scratch`, `lu_solve_with_scratch`,
+/// `cholesky_decompose_with_scratch`, `cholesky_solve_with_scratch`, and
+/// `qr_least_squares_with_scratch`).
+#[derive(Debug, Clone, Default)]
+pub struct LinalgScratch {
+    b_pack: Vec<f64>,
+    a_work: Vec<f64>,
+    rhs_work: Vec<f64>,
+    scale: Vec<f64>,
+    perm: Vec<usize>,
+    vec_work1: Vec<f64>,
+    vec_work2: Vec<f64>,
+    wy_v: Vec<f64>,
+    wy_v_t: Vec<f64>,
+    wy_t: Vec<f64>,
+    wy_w: Vec<f64>,
+    wy_tau: Vec<f64>,
+}
+
+impl LinalgScratch {
+    /// Creates an empty scratch workspace that grows lazily on first use and is
+    /// subsequently reused with zero heap allocations.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pre-allocates scratch buffers sized for dense operations up to `max_rows x max_cols`.
+    #[must_use]
+    pub fn with_capacity(max_rows: usize, max_cols: usize) -> Self {
+        let max_dim = max_rows.max(max_cols);
+        Self {
+            b_pack: Vec::with_capacity(GEMM_KC * GEMM_NC),
+            a_work: Vec::with_capacity(max_rows.saturating_mul(max_cols)),
+            rhs_work: Vec::with_capacity(max_rows),
+            scale: Vec::with_capacity(max_dim),
+            perm: Vec::with_capacity(max_dim),
+            vec_work1: Vec::with_capacity(max_dim.saturating_mul(LU_NB.min(max_dim.max(1)))),
+            vec_work2: Vec::with_capacity(max_dim),
+            wy_v: Vec::with_capacity(max_rows.saturating_mul(QR_NB)),
+            wy_v_t: Vec::with_capacity(QR_NB.saturating_mul(max_rows)),
+            wy_t: Vec::with_capacity(QR_NB * QR_NB),
+            wy_w: Vec::with_capacity(QR_NB.saturating_mul(max_cols)),
+            wy_tau: Vec::with_capacity(QR_NB),
+        }
+    }
+}
+
+/// Cache-blocked, 4x4 register-tiled general matrix multiply-accumulate:
+/// `C[0..m, 0..n] += alpha * A[0..m, 0..k] * B[0..k, 0..n]`.
+///
+/// Packs 4-column strips of each `KC x NC` tile of `B` into `b_pack` for
+/// unit-stride L1d streaming and exposes 16 independent scalar accumulators
+/// (4 AVX2 / 8 NEON vector lanes) inside the innermost `k` loop.
+#[allow(clippy::too_many_arguments)]
+fn gemm_blocked_add(
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f64,
+    a: &[f64],
+    lda: usize,
+    b: &[f64],
+    ldb: usize,
+    c: &mut [f64],
+    ldc: usize,
+    b_pack: &mut Vec<f64>,
+) {
+    if m == 0 || n == 0 || k == 0 || alpha == 0.0 {
+        return;
+    }
+
+    for j0 in (0..n).step_by(GEMM_NC) {
+        let jb = (n - j0).min(GEMM_NC);
+        let jb4 = jb & !3;
+
+        for k0 in (0..k).step_by(GEMM_KC) {
+            let kb = (k - k0).min(GEMM_KC);
+
+            // Pack B[k0..k0+kb, j0..j0+jb4] in contiguous 4-column micro-panels.
+            let pack_len = kb * jb4;
+            if b_pack.len() < pack_len {
+                b_pack.resize(pack_len, 0.0);
+            }
+            let mut dst = 0_usize;
+            for jp in (0..jb4).step_by(4) {
+                let col = j0 + jp;
+                for p in 0..kb {
+                    let src = (k0 + p) * ldb + col;
+                    b_pack[dst] = b[src];
+                    b_pack[dst + 1] = b[src + 1];
+                    b_pack[dst + 2] = b[src + 2];
+                    b_pack[dst + 3] = b[src + 3];
+                    dst += 4;
+                }
+            }
+
+            for i0 in (0..m).step_by(GEMM_MC) {
+                let ib = (m - i0).min(GEMM_MC);
+                let ib4 = ib & !3;
+
+                // 4x4 register-tiled micro-kernel over aligned row/col strips.
+                for ir in (0..ib4).step_by(4) {
+                    let r0 = i0 + ir;
+                    let r1 = r0 + 1;
+                    let r2 = r0 + 2;
+                    let r3 = r0 + 3;
+                    let a0_s = &a[r0 * lda + k0..r0 * lda + k0 + kb];
+                    let a1_s = &a[r1 * lda + k0..r1 * lda + k0 + kb];
+                    let a2_s = &a[r2 * lda + k0..r2 * lda + k0 + kb];
+                    let a3_s = &a[r3 * lda + k0..r3 * lda + k0 + kb];
+
+                    for jp_idx in 0..(jb4 / 4) {
+                        let col = j0 + jp_idx * 4;
+                        let bp = &b_pack[jp_idx * kb * 4..(jp_idx + 1) * kb * 4];
+                        let (bp_chunks, _) = bp.as_chunks::<4>();
+
+                        let (mut c00, mut c01, mut c02, mut c03) = (0.0, 0.0, 0.0, 0.0);
+                        let (mut c10, mut c11, mut c12, mut c13) = (0.0, 0.0, 0.0, 0.0);
+                        let (mut c20, mut c21, mut c22, mut c23) = (0.0, 0.0, 0.0, 0.0);
+                        let (mut c30, mut c31, mut c32, mut c33) = (0.0, 0.0, 0.0, 0.0);
+
+                        for ((((bv, &a0), &a1), &a2), &a3) in bp_chunks
+                            .iter()
+                            .zip(a0_s.iter())
+                            .zip(a1_s.iter())
+                            .zip(a2_s.iter())
+                            .zip(a3_s.iter())
+                        {
+                            let b0 = bv[0];
+                            let b1 = bv[1];
+                            let b2 = bv[2];
+                            let b3 = bv[3];
+
+                            c00 += a0 * b0;
+                            c01 += a0 * b1;
+                            c02 += a0 * b2;
+                            c03 += a0 * b3;
+
+                            c10 += a1 * b0;
+                            c11 += a1 * b1;
+                            c12 += a1 * b2;
+                            c13 += a1 * b3;
+
+                            c20 += a2 * b0;
+                            c21 += a2 * b1;
+                            c22 += a2 * b2;
+                            c23 += a2 * b3;
+
+                            c30 += a3 * b0;
+                            c31 += a3 * b1;
+                            c32 += a3 * b2;
+                            c33 += a3 * b3;
+                        }
+
+                        let o0 = r0 * ldc + col;
+                        c[o0] += alpha * c00;
+                        c[o0 + 1] += alpha * c01;
+                        c[o0 + 2] += alpha * c02;
+                        c[o0 + 3] += alpha * c03;
+
+                        let o1 = r1 * ldc + col;
+                        c[o1] += alpha * c10;
+                        c[o1 + 1] += alpha * c11;
+                        c[o1 + 2] += alpha * c12;
+                        c[o1 + 3] += alpha * c13;
+
+                        let o2 = r2 * ldc + col;
+                        c[o2] += alpha * c20;
+                        c[o2 + 1] += alpha * c21;
+                        c[o2 + 2] += alpha * c22;
+                        c[o2 + 3] += alpha * c23;
+
+                        let o3 = r3 * ldc + col;
+                        c[o3] += alpha * c30;
+                        c[o3 + 1] += alpha * c31;
+                        c[o3 + 2] += alpha * c32;
+                        c[o3 + 3] += alpha * c33;
+                    }
+
+                    // Remainder columns jb4..jb for rows r0..r3.
+                    for j in (j0 + jb4)..(j0 + jb) {
+                        let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+                        for p in 0..kb {
+                            let bv = b[(k0 + p) * ldb + j];
+                            s0 += a0_s[p] * bv;
+                            s1 += a1_s[p] * bv;
+                            s2 += a2_s[p] * bv;
+                            s3 += a3_s[p] * bv;
+                        }
+                        c[r0 * ldc + j] += alpha * s0;
+                        c[r1 * ldc + j] += alpha * s1;
+                        c[r2 * ldc + j] += alpha * s2;
+                        c[r3 * ldc + j] += alpha * s3;
+                    }
+                }
+
+                // Remainder rows ib4..ib.
+                for r in (i0 + ib4)..(i0 + ib) {
+                    let a_s = &a[r * lda + k0..r * lda + k0 + kb];
+                    for jp_idx in 0..(jb4 / 4) {
+                        let col = j0 + jp_idx * 4;
+                        let bp = &b_pack[jp_idx * kb * 4..(jp_idx + 1) * kb * 4];
+                        let (bp_chunks, _) = bp.as_chunks::<4>();
+                        let (mut c0, mut c1, mut c2, mut c3) = (0.0, 0.0, 0.0, 0.0);
+                        for (bv, &av) in bp_chunks.iter().zip(a_s.iter()) {
+                            c0 += av * bv[0];
+                            c1 += av * bv[1];
+                            c2 += av * bv[2];
+                            c3 += av * bv[3];
+                        }
+                        let o = r * ldc + col;
+                        c[o] += alpha * c0;
+                        c[o + 1] += alpha * c1;
+                        c[o + 2] += alpha * c2;
+                        c[o + 3] += alpha * c3;
+                    }
+                    for j in (j0 + jb4)..(j0 + jb) {
+                        let mut s = 0.0;
+                        for (p, &av) in a_s.iter().enumerate() {
+                            s += av * b[(k0 + p) * ldb + j];
+                        }
+                        c[r * ldc + j] += alpha * s;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Blocked symmetric rank-k lower-triangular update for Cholesky factorization:
+/// `L[j1..n, j1..n] -= L[j1..n, j0..j0+jb] * L[j1..n, j0..j0+jb]^T` (for `i >= j`).
+fn syrk_lower_blocked_sub(l: &mut [f64], n: usize, j0: usize, jb: usize, j1: usize) {
+    const TILE: usize = 64;
+    for i_blk in (j1..n).step_by(TILE) {
+        let i_end = (i_blk + TILE).min(n);
+        for j_blk in (j1..=i_blk).step_by(TILE) {
+            let j_end = (j_blk + TILE).min(n);
+            if j_blk < i_blk {
+                // Strictly below diagonal: full rectangular 4x4 register-tiled A * B^T update.
+                let ib = i_end - i_blk;
+                let jb_t = j_end - j_blk;
+                let ib4 = ib & !3;
+                let jb4 = jb_t & !3;
+
+                for ir in (0..ib4).step_by(4) {
+                    let r0 = i_blk + ir;
+                    let r1 = r0 + 1;
+                    let r2 = r0 + 2;
+                    let r3 = r0 + 3;
+                    for jc in (0..jb4).step_by(4) {
+                        let c0 = j_blk + jc;
+                        let c1 = c0 + 1;
+                        let c2 = c0 + 2;
+                        let c3 = c0 + 3;
+
+                        let (mut s00, mut s01, mut s02, mut s03) = (0.0, 0.0, 0.0, 0.0);
+                        let (mut s10, mut s11, mut s12, mut s13) = (0.0, 0.0, 0.0, 0.0);
+                        let (mut s20, mut s21, mut s22, mut s23) = (0.0, 0.0, 0.0, 0.0);
+                        let (mut s30, mut s31, mut s32, mut s33) = (0.0, 0.0, 0.0, 0.0);
+
+                        let a0_base = r0 * n + j0;
+                        let a1_base = r1 * n + j0;
+                        let a2_base = r2 * n + j0;
+                        let a3_base = r3 * n + j0;
+                        let b0_base = c0 * n + j0;
+                        let b1_base = c1 * n + j0;
+                        let b2_base = c2 * n + j0;
+                        let b3_base = c3 * n + j0;
+
+                        for p in 0..jb {
+                            let a0 = l[a0_base + p];
+                            let a1 = l[a1_base + p];
+                            let a2 = l[a2_base + p];
+                            let a3 = l[a3_base + p];
+                            let b0 = l[b0_base + p];
+                            let b1 = l[b1_base + p];
+                            let b2 = l[b2_base + p];
+                            let b3 = l[b3_base + p];
+
+                            s00 += a0 * b0;
+                            s01 += a0 * b1;
+                            s02 += a0 * b2;
+                            s03 += a0 * b3;
+
+                            s10 += a1 * b0;
+                            s11 += a1 * b1;
+                            s12 += a1 * b2;
+                            s13 += a1 * b3;
+
+                            s20 += a2 * b0;
+                            s21 += a2 * b1;
+                            s22 += a2 * b2;
+                            s23 += a2 * b3;
+
+                            s30 += a3 * b0;
+                            s31 += a3 * b1;
+                            s32 += a3 * b2;
+                            s33 += a3 * b3;
+                        }
+
+                        l[r0 * n + c0] -= s00;
+                        l[r0 * n + c1] -= s01;
+                        l[r0 * n + c2] -= s02;
+                        l[r0 * n + c3] -= s03;
+
+                        l[r1 * n + c0] -= s10;
+                        l[r1 * n + c1] -= s11;
+                        l[r1 * n + c2] -= s12;
+                        l[r1 * n + c3] -= s13;
+
+                        l[r2 * n + c0] -= s20;
+                        l[r2 * n + c1] -= s21;
+                        l[r2 * n + c2] -= s22;
+                        l[r2 * n + c3] -= s23;
+
+                        l[r3 * n + c0] -= s30;
+                        l[r3 * n + c1] -= s31;
+                        l[r3 * n + c2] -= s32;
+                        l[r3 * n + c3] -= s33;
+                    }
+                    for j in (j_blk + jb4)..j_end {
+                        let b_base = j * n + j0;
+                        let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+                        let a0_base = r0 * n + j0;
+                        let a1_base = r1 * n + j0;
+                        let a2_base = r2 * n + j0;
+                        let a3_base = r3 * n + j0;
+                        for p in 0..jb {
+                            let bp = l[b_base + p];
+                            s0 += l[a0_base + p] * bp;
+                            s1 += l[a1_base + p] * bp;
+                            s2 += l[a2_base + p] * bp;
+                            s3 += l[a3_base + p] * bp;
+                        }
+                        l[r0 * n + j] -= s0;
+                        l[r1 * n + j] -= s1;
+                        l[r2 * n + j] -= s2;
+                        l[r3 * n + j] -= s3;
+                    }
+                }
+                for i in (i_blk + ib4)..i_end {
+                    for j in j_blk..j_end {
+                        let d = dot_raw_unrolled4(
+                            &l[i * n + j0..i * n + j0 + jb],
+                            &l[j * n + j0..j * n + j0 + jb],
+                        );
+                        l[i * n + j] -= d;
+                    }
+                }
+            } else {
+                // Diagonal tile: update lower triangle (i >= j) only.
+                for i in i_blk..i_end {
+                    for j in j_blk..=i {
+                        let d = dot_raw_unrolled4(
+                            &l[i * n + j0..i * n + j0 + jb],
+                            &l[j * n + j0..j * n + j0 + jb],
+                        );
+                        l[i * n + j] -= d;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl DenseMatrix {
     /// Allocates a zero-filled `nrows x ncols` matrix.
     pub fn zeros(nrows: usize, ncols: usize) -> Result<Self> {
@@ -416,37 +795,73 @@ impl DenseMatrix {
         &self.data
     }
 
-    /// Returns the matrix transpose $A^T$.
+    /// Returns the matrix transpose $A^T$ using L1d cache-blocked 32x32 tiles above threshold.
     pub fn transpose(&self) -> Result<Self> {
         let mut out = Self::zeros(self.ncols, self.nrows)?;
-        for r in 0..self.nrows {
-            for c in 0..self.ncols {
-                out.data[c * self.nrows + r] = self.data[r * self.ncols + c];
+        if self.nrows > DENSE_BLOCK_THRESHOLD || self.ncols > DENSE_BLOCK_THRESHOLD {
+            const TILE: usize = 32;
+            for r0 in (0..self.nrows).step_by(TILE) {
+                let r_end = (r0 + TILE).min(self.nrows);
+                for c0 in (0..self.ncols).step_by(TILE) {
+                    let c_end = (c0 + TILE).min(self.ncols);
+                    for r in r0..r_end {
+                        let src_row = r * self.ncols;
+                        for c in c0..c_end {
+                            out.data[c * self.nrows + r] = self.data[src_row + c];
+                        }
+                    }
+                }
+            }
+        } else {
+            for r in 0..self.nrows {
+                for c in 0..self.ncols {
+                    out.data[c * self.nrows + r] = self.data[r * self.ncols + c];
+                }
             }
         }
         Ok(out)
     }
 
-    /// Matrix-vector product $y = A x$ using 4x-unrolled pairwise dot products.
-    pub fn matvec(&self, x: &[f64]) -> Result<Vec<f64>> {
+    /// Matrix-vector product $y = A x$ written into a pre-allocated slice `out`.
+    pub fn matvec_into(&self, x: &[f64], out: &mut [f64]) -> Result<()> {
         if x.len() != self.ncols {
             return Err(WindsolarError::DimensionMismatch {
                 expected: self.ncols,
                 actual: x.len(),
-                context: "DenseMatrix::matvec",
+                context: "DenseMatrix::matvec_into (x)",
+            });
+        }
+        if out.len() != self.nrows {
+            return Err(WindsolarError::DimensionMismatch {
+                expected: self.nrows,
+                actual: out.len(),
+                context: "DenseMatrix::matvec_into (out)",
             });
         }
         check_slice_finite("x", x)?;
-        let mut y = vec![0.0; self.nrows];
-        for (r, out_r) in y.iter_mut().enumerate() {
+        for (r, out_r) in out.iter_mut().enumerate() {
             let row = &self.data[r * self.ncols..(r + 1) * self.ncols];
             *out_r = dot_raw_unrolled4(row, x);
         }
+        Ok(())
+    }
+
+    /// Matrix-vector product $y = A x$ using 4x-unrolled pairwise dot products.
+    pub fn matvec(&self, x: &[f64]) -> Result<Vec<f64>> {
+        let mut y = vec![0.0; self.nrows];
+        self.matvec_into(x, &mut y)?;
         Ok(y)
     }
 
-    /// Dense matrix-matrix product $C = A B$ using 4x-unrolled row-major DAXPY sweeps.
-    pub fn matmul(&self, rhs: &Self) -> Result<Self> {
+    /// Dense matrix-matrix product $C = A B$ written into a pre-allocated `out`
+    /// matrix using `scratch`, automatically dispatching to a cache-blocked 4x4
+    /// register-tiled GEMM whenever any dimension exceeds 64.
+    pub fn matmul_into_with_scratch(
+        &self,
+        rhs: &Self,
+        out: &mut Self,
+        scratch: &mut LinalgScratch,
+    ) -> Result<()> {
         if self.ncols != rhs.nrows {
             return Err(WindsolarError::DimensionMismatch {
                 expected: self.ncols,
@@ -454,18 +869,58 @@ impl DenseMatrix {
                 context: "DenseMatrix::matmul",
             });
         }
-        let mut out = Self::zeros(self.nrows, rhs.ncols)?;
-        for i in 0..self.nrows {
-            for k in 0..self.ncols {
-                let a_ik = self.data[i * self.ncols + k];
-                if a_ik == 0.0 {
-                    continue;
+        let expected_len =
+            self.nrows
+                .checked_mul(rhs.ncols)
+                .ok_or_else(|| WindsolarError::InvalidInput {
+                    field: "dimensions",
+                    reason: "matrix dimensions overflow usize".to_string(),
+                })?;
+        out.nrows = self.nrows;
+        out.ncols = rhs.ncols;
+        out.data.clear();
+        out.data.resize(expected_len, 0.0);
+
+        if self.nrows > DENSE_BLOCK_THRESHOLD
+            || self.ncols > DENSE_BLOCK_THRESHOLD
+            || rhs.ncols > DENSE_BLOCK_THRESHOLD
+        {
+            gemm_blocked_add(
+                self.nrows,
+                rhs.ncols,
+                self.ncols,
+                1.0,
+                &self.data,
+                self.ncols,
+                &rhs.data,
+                rhs.ncols,
+                &mut out.data,
+                rhs.ncols,
+                &mut scratch.b_pack,
+            );
+        } else {
+            for i in 0..self.nrows {
+                for k in 0..self.ncols {
+                    let a_ik = self.data[i * self.ncols + k];
+                    if a_ik == 0.0 {
+                        continue;
+                    }
+                    let rhs_row = &rhs.data[k * rhs.ncols..(k + 1) * rhs.ncols];
+                    let out_row = &mut out.data[i * rhs.ncols..(i + 1) * rhs.ncols];
+                    axpy_raw_unrolled4(out_row, a_ik, rhs_row);
                 }
-                let rhs_row = &rhs.data[k * rhs.ncols..(k + 1) * rhs.ncols];
-                let out_row = &mut out.data[i * rhs.ncols..(i + 1) * rhs.ncols];
-                axpy_raw_unrolled4(out_row, a_ik, rhs_row);
             }
         }
+        Ok(())
+    }
+
+    /// Dense matrix-matrix product $C = A B$ using 4x-unrolled row-major DAXPY sweeps
+    /// for small matrices ($\le 64$) and cache-blocked 4x4 register-tiled GEMM
+    /// whenever any dimension exceeds 64.
+    pub fn matmul(&self, rhs: &Self) -> Result<Self> {
+        let mut out = Self::zeros(self.nrows, rhs.ncols)?;
+        let mut scratch = LinalgScratch::new();
+        self.matmul_into_with_scratch(rhs, &mut out, &mut scratch)?;
         Ok(out)
     }
 }
@@ -754,8 +1209,13 @@ impl CubicSpline {
 }
 
 /// Solves a dense square linear system $A x = b$ via LU factorization with
-/// scaled partial pivoting.
-pub fn lu_solve(a: &DenseMatrix, b: &[f64]) -> Result<Vec<f64>> {
+/// scaled partial pivoting using reusable `scratch` buffers (zero inner allocations)
+/// and right-looking cache-blocked Schur-complement updates when $n > 64$.
+pub fn lu_solve_with_scratch(
+    a: &DenseMatrix,
+    b: &[f64],
+    scratch: &mut LinalgScratch,
+) -> Result<Vec<f64>> {
     let n = a.nrows();
     if n == 0 {
         return Err(WindsolarError::EmptySeries {
@@ -778,9 +1238,13 @@ pub fn lu_solve(a: &DenseMatrix, b: &[f64]) -> Result<Vec<f64>> {
     }
     check_slice_finite("b", b)?;
 
-    let mut lu = a.data.clone();
-    let mut scale = vec![0.0; n];
-    for i in 0..n {
+    scratch.a_work.clear();
+    scratch.a_work.extend_from_slice(&a.data);
+    let lu = &mut scratch.a_work;
+
+    scratch.scale.resize(n, 0.0);
+    let scale = &mut scratch.scale;
+    for (i, s_slot) in scale.iter_mut().enumerate().take(n) {
         let mut row_max = 0.0_f64;
         for &val in &lu[i * n..(i + 1) * n] {
             row_max = row_max.max(val.abs());
@@ -790,63 +1254,179 @@ pub fn lu_solve(a: &DenseMatrix, b: &[f64]) -> Result<Vec<f64>> {
                 context: "linalg::lu_solve",
             });
         }
-        scale[i] = row_max;
+        *s_slot = row_max;
     }
 
-    let mut perm: Vec<usize> = (0..n).collect();
-    let mut pivot_tail = vec![0.0; n];
-    for k in 0..n {
-        let mut best_row = k;
-        let mut best_ratio = -1.0_f64;
-        for (i, &p_i) in perm.iter().enumerate().skip(k) {
-            let ratio = lu[p_i * n + k].abs() / scale[p_i];
-            if ratio > best_ratio {
-                best_ratio = ratio;
-                best_row = i;
+    scratch.perm.clear();
+    scratch.perm.extend(0..n);
+    let perm = &mut scratch.perm;
+
+    if n <= DENSE_BLOCK_THRESHOLD {
+        scratch.vec_work1.resize(n, 0.0);
+        let pivot_tail = &mut scratch.vec_work1;
+        for k in 0..n {
+            let mut best_row = k;
+            let mut best_ratio = -1.0_f64;
+            for (i, &p_i) in perm.iter().enumerate().skip(k) {
+                let ratio = lu[p_i * n + k].abs() / scale[p_i];
+                if ratio > best_ratio {
+                    best_ratio = ratio;
+                    best_row = i;
+                }
             }
-        }
-        if best_ratio <= 1e-15 {
-            return Err(WindsolarError::SingularMatrix {
-                context: "linalg::lu_solve",
-            });
-        }
-        perm.swap(k, best_row);
-        let pk = perm[k];
-        let pivot = lu[pk * n + k];
-        let tail_len = n - (k + 1);
-        if tail_len > 0 {
-            pivot_tail[..tail_len].copy_from_slice(&lu[pk * n + k + 1..pk * n + n]);
+            if best_ratio <= 1e-15 {
+                return Err(WindsolarError::SingularMatrix {
+                    context: "linalg::lu_solve",
+                });
+            }
+            perm.swap(k, best_row);
+            let pk = perm[k];
+            let pivot = lu[pk * n + k];
+            let tail_len = n - (k + 1);
+            if tail_len > 0 {
+                pivot_tail[..tail_len].copy_from_slice(&lu[pk * n + k + 1..pk * n + n]);
+            }
+
+            for &pi in perm.iter().skip(k + 1) {
+                let factor = lu[pi * n + k] / pivot;
+                lu[pi * n + k] = factor;
+                if tail_len > 0 && factor != 0.0 {
+                    axpy_raw_unrolled4(
+                        &mut lu[pi * n + k + 1..pi * n + n],
+                        -factor,
+                        &pivot_tail[..tail_len],
+                    );
+                }
+            }
         }
 
-        for &pi in perm.iter().skip(k + 1) {
-            let factor = lu[pi * n + k] / pivot;
-            lu[pi * n + k] = factor;
-            if tail_len > 0 && factor != 0.0 {
-                axpy_raw_unrolled4(
-                    &mut lu[pi * n + k + 1..pi * n + n],
-                    -factor,
-                    &pivot_tail[..tail_len],
-                );
+        // Forward substitution: L y = P b
+        scratch.rhs_work.resize(n, 0.0);
+        let y = &mut scratch.rhs_work;
+        for i in 0..n {
+            let pi = perm[i];
+            let dot = dot_raw_unrolled4(&lu[pi * n..pi * n + i], &y[..i]);
+            y[i] = b[pi] - dot;
+        }
+
+        // Backward substitution: U x = y
+        let mut x = vec![0.0; n];
+        for i in (0..n).rev() {
+            let pi = perm[i];
+            let dot = dot_raw_unrolled4(&lu[pi * n + i + 1..pi * n + n], &x[i + 1..n]);
+            let sum = y[i] - dot;
+            let diag = lu[pi * n + i];
+            if diag.abs() <= 1e-15 * scale[pi] {
+                return Err(WindsolarError::SingularMatrix {
+                    context: "linalg::lu_solve",
+                });
             }
+            x[i] = sum / diag;
+        }
+        return Ok(x);
+    }
+
+    // Right-looking cache-blocked LU with physical row swaps for contiguous TRSM + GEMM.
+    for k0 in (0..n).step_by(LU_NB) {
+        let kb = (n - k0).min(LU_NB);
+        let k1 = k0 + kb;
+
+        // 1. Panel factorization of columns k0..k1 over rows k0..n.
+        for k in k0..k1 {
+            let mut best_row = k;
+            let mut best_ratio = -1.0_f64;
+            for (i, &s_i) in scale.iter().enumerate().take(n).skip(k) {
+                let ratio = lu[i * n + k].abs() / s_i;
+                if ratio > best_ratio {
+                    best_ratio = ratio;
+                    best_row = i;
+                }
+            }
+            if best_ratio <= 1e-15 {
+                return Err(WindsolarError::SingularMatrix {
+                    context: "linalg::lu_solve",
+                });
+            }
+            if best_row != k {
+                perm.swap(k, best_row);
+                scale.swap(k, best_row);
+                let (top, bot) = lu.split_at_mut(best_row * n);
+                top[k * n..(k + 1) * n].swap_with_slice(&mut bot[..n]);
+            }
+            let pivot = lu[k * n + k];
+            let panel_tail = k1 - (k + 1);
+            if panel_tail > 0 {
+                scratch.vec_work2.resize(panel_tail, 0.0);
+                scratch.vec_work2[..panel_tail].copy_from_slice(&lu[k * n + k + 1..k * n + k1]);
+            }
+            for i in (k + 1)..n {
+                let factor = lu[i * n + k] / pivot;
+                lu[i * n + k] = factor;
+                if panel_tail > 0 && factor != 0.0 {
+                    axpy_raw_unrolled4(
+                        &mut lu[i * n + k + 1..i * n + k1],
+                        -factor,
+                        &scratch.vec_work2[..panel_tail],
+                    );
+                }
+            }
+        }
+
+        if k1 < n {
+            // 2. Triangular solve U12 = L11^{-1} A12 on rows k0..k1, cols k1..n.
+            let trail = n - k1;
+            for i in (k0 + 1)..k1 {
+                let (top, bot) = lu.split_at_mut(i * n);
+                let (bot_left, dst_row) = bot[..n].split_at_mut(k1);
+                for p in k0..i {
+                    let l_ip = bot_left[p];
+                    if l_ip != 0.0 {
+                        axpy_raw_unrolled4(dst_row, -l_ip, &top[p * n + k1..p * n + n]);
+                    }
+                }
+            }
+
+            // 3. Blocked Schur complement update: A22 -= L21 * U12 via 4x4 register-tiled GEMM.
+            let l21_len = trail * kb;
+            if scratch.vec_work1.len() < l21_len {
+                scratch.vec_work1.resize(l21_len, 0.0);
+            }
+            let (top, bot) = lu.split_at_mut(k1 * n);
+            for r in 0..trail {
+                scratch.vec_work1[r * kb..(r + 1) * kb]
+                    .copy_from_slice(&bot[r * n + k0..r * n + k1]);
+            }
+            gemm_blocked_add(
+                trail,
+                trail,
+                kb,
+                -1.0,
+                &scratch.vec_work1[..l21_len],
+                kb,
+                &top[k0 * n + k1..],
+                n,
+                &mut bot[k1..],
+                n,
+                &mut scratch.b_pack,
+            );
         }
     }
 
-    // Forward substitution: L y = P b
-    let mut y = vec![0.0; n];
+    // Forward substitution: L y = P b (rows are physically permuted in `lu`).
+    scratch.rhs_work.resize(n, 0.0);
+    let y = &mut scratch.rhs_work;
     for i in 0..n {
-        let pi = perm[i];
-        let dot = dot_raw_unrolled4(&lu[pi * n..pi * n + i], &y[..i]);
-        y[i] = b[pi] - dot;
+        let dot = dot_raw_unrolled4(&lu[i * n..i * n + i], &y[..i]);
+        y[i] = b[perm[i]] - dot;
     }
 
-    // Backward substitution: U x = y
+    // Backward substitution: U x = y.
     let mut x = vec![0.0; n];
     for i in (0..n).rev() {
-        let pi = perm[i];
-        let dot = dot_raw_unrolled4(&lu[pi * n + i + 1..pi * n + n], &x[i + 1..n]);
+        let dot = dot_raw_unrolled4(&lu[i * n + i + 1..i * n + n], &x[i + 1..n]);
         let sum = y[i] - dot;
-        let diag = lu[pi * n + i];
-        if diag.abs() <= 1e-15 * scale[pi] {
+        let diag = lu[i * n + i];
+        if diag.abs() <= 1e-15 * scale[i] {
             return Err(WindsolarError::SingularMatrix {
                 context: "linalg::lu_solve",
             });
@@ -856,9 +1436,17 @@ pub fn lu_solve(a: &DenseMatrix, b: &[f64]) -> Result<Vec<f64>> {
     Ok(x)
 }
 
+/// Solves a dense square linear system $A x = b$ via LU factorization with
+/// scaled partial pivoting (cache-blocked for $n > 64$).
+pub fn lu_solve(a: &DenseMatrix, b: &[f64]) -> Result<Vec<f64>> {
+    let mut scratch = LinalgScratch::new();
+    lu_solve_with_scratch(a, b, &mut scratch)
+}
+
 /// Computes the lower-triangular Cholesky factor $L$ of a symmetric positive-definite
-/// matrix $A = L L^T$.
-pub fn cholesky_decompose(a: &DenseMatrix) -> Result<DenseMatrix> {
+/// matrix $A = L L^T$ directly into `out`, automatically using right-looking
+/// cache-blocked `DPOTRF` (`NB = 64`) when $n > 64$.
+pub fn cholesky_decompose_into(a: &DenseMatrix, out: &mut DenseMatrix) -> Result<()> {
     let n = a.nrows();
     if n == 0 {
         return Err(WindsolarError::EmptySeries {
@@ -888,29 +1476,104 @@ pub fn cholesky_decompose(a: &DenseMatrix) -> Result<DenseMatrix> {
             }
         }
     }
-    let mut l = DenseMatrix::zeros(n, n)?;
-    for i in 0..n {
-        for j in 0..=i {
-            let dot = dot_raw_unrolled4(&l.data[i * n..i * n + j], &l.data[j * n..j * n + j]);
-            if i == j {
-                let diag_sq = a.data[i * n + i] - dot;
-                if diag_sq <= 0.0 || !diag_sq.is_finite() {
-                    return Err(WindsolarError::SingularMatrix {
-                        context: "linalg::cholesky_decompose (matrix not SPD)",
-                    });
+
+    out.nrows = n;
+    out.ncols = n;
+    out.data.clear();
+    out.data.resize(n * n, 0.0);
+
+    if n <= DENSE_BLOCK_THRESHOLD {
+        for i in 0..n {
+            for j in 0..=i {
+                let dot =
+                    dot_raw_unrolled4(&out.data[i * n..i * n + j], &out.data[j * n..j * n + j]);
+                if i == j {
+                    let diag_sq = a.data[i * n + i] - dot;
+                    if diag_sq <= 0.0 || !diag_sq.is_finite() {
+                        return Err(WindsolarError::SingularMatrix {
+                            context: "linalg::cholesky_decompose (matrix not SPD)",
+                        });
+                    }
+                    out.data[i * n + j] = diag_sq.sqrt();
+                } else {
+                    let sym_entry = 0.5 * (a.data[i * n + j] + a.data[j * n + i]);
+                    out.data[i * n + j] = (sym_entry - dot) / out.data[j * n + j];
                 }
-                l.data[i * n + j] = diag_sq.sqrt();
-            } else {
-                let sym_entry = 0.5 * (a.data[i * n + j] + a.data[j * n + i]);
-                l.data[i * n + j] = (sym_entry - dot) / l.data[j * n + j];
             }
         }
+        return Ok(());
     }
+
+    // Seed lower triangle with symmetrized A.
+    for i in 0..n {
+        out.data[i * n + i] = a.data[i * n + i];
+        for j in 0..i {
+            out.data[i * n + j] = 0.5 * (a.data[i * n + j] + a.data[j * n + i]);
+        }
+    }
+
+    // Right-looking cache-blocked Cholesky (DPOTRF): diagonal panel + TRSM + blocked SYRK.
+    for j0 in (0..n).step_by(CHOL_NB) {
+        let jb = (n - j0).min(CHOL_NB);
+        let j1 = j0 + jb;
+
+        // 1. Unblocked Cholesky on diagonal jb x jb block L[j0..j1, j0..j1].
+        for i in j0..j1 {
+            for j in j0..=i {
+                let dot = dot_raw_unrolled4(
+                    &out.data[i * n + j0..i * n + j],
+                    &out.data[j * n + j0..j * n + j],
+                );
+                if i == j {
+                    let diag_sq = out.data[i * n + i] - dot;
+                    if diag_sq <= 0.0 || !diag_sq.is_finite() {
+                        return Err(WindsolarError::SingularMatrix {
+                            context: "linalg::cholesky_decompose (matrix not SPD)",
+                        });
+                    }
+                    out.data[i * n + i] = diag_sq.sqrt();
+                } else {
+                    out.data[i * n + j] = (out.data[i * n + j] - dot) / out.data[j * n + j];
+                }
+            }
+        }
+
+        if j1 < n {
+            // 2. Triangular solve L21 * L11^T = A21 for rows j1..n, cols j0..j1.
+            for i in j1..n {
+                for j in j0..j1 {
+                    let dot = dot_raw_unrolled4(
+                        &out.data[i * n + j0..i * n + j],
+                        &out.data[j * n + j0..j * n + j],
+                    );
+                    out.data[i * n + j] = (out.data[i * n + j] - dot) / out.data[j * n + j];
+                }
+            }
+
+            // 3. Blocked lower-triangular SYRK: A22 -= L21 * L21^T.
+            syrk_lower_blocked_sub(&mut out.data, n, j0, jb, j1);
+        }
+    }
+    Ok(())
+}
+
+/// Computes the lower-triangular Cholesky factor $L$ of a symmetric positive-definite
+/// matrix $A = L L^T$ (cache-blocked for $n > 64$).
+pub fn cholesky_decompose(a: &DenseMatrix) -> Result<DenseMatrix> {
+    let mut l = DenseMatrix::zeros(0, 0)?;
+    cholesky_decompose_into(a, &mut l)?;
     Ok(l)
 }
 
-/// Solves a symmetric positive-definite system $A x = b$ using Cholesky factorization.
-pub fn cholesky_solve(a: &DenseMatrix, b: &[f64]) -> Result<Vec<f64>> {
+/// Solves a symmetric positive-definite system $A x = b$ using Cholesky factorization
+/// with reusable `factor_buf` and `scratch` (zero inner-loop allocations) and
+/// contiguous row-oriented backward substitution.
+pub fn cholesky_solve_with_scratch(
+    a: &DenseMatrix,
+    b: &[f64],
+    factor_buf: &mut DenseMatrix,
+    scratch: &mut LinalgScratch,
+) -> Result<Vec<f64>> {
     let n = a.nrows();
     if b.len() != n {
         return Err(WindsolarError::DimensionMismatch {
@@ -920,28 +1583,43 @@ pub fn cholesky_solve(a: &DenseMatrix, b: &[f64]) -> Result<Vec<f64>> {
         });
     }
     check_slice_finite("b", b)?;
-    let l = cholesky_decompose(a)?;
-    // Solve L y = b using 4x-unrolled dot products
-    let mut y = vec![0.0; n];
+    cholesky_decompose_into(a, factor_buf)?;
+
+    // Solve L y = b using 4x-unrolled dot products.
+    scratch.rhs_work.resize(n, 0.0);
+    let y = &mut scratch.rhs_work;
     for i in 0..n {
-        let dot = dot_raw_unrolled4(&l.data[i * n..i * n + i], &y[..i]);
-        y[i] = (b[i] - dot) / l.data[i * n + i];
+        let dot = dot_raw_unrolled4(&factor_buf.data[i * n..i * n + i], &y[..i]);
+        y[i] = (b[i] - dot) / factor_buf.data[i * n + i];
     }
-    // Solve L^T x = y
-    let mut x = vec![0.0; n];
-    for i in (0..n).rev() {
-        let mut sum = KahanSum::new();
-        for j in (i + 1)..n {
-            sum.add(l.data[j * n + i] * x[j]);
+
+    // Solve L^T x = y via row-oriented contiguous DAXPY sweeps (eliminates strided column reads).
+    let mut x = y[..n].to_vec();
+    for j in (0..n).rev() {
+        let xj = x[j] / factor_buf.data[j * n + j];
+        x[j] = xj;
+        if j > 0 && xj != 0.0 {
+            axpy_raw_unrolled4(&mut x[..j], -xj, &factor_buf.data[j * n..j * n + j]);
         }
-        x[i] = (y[i] - sum.total()) / l.data[i * n + i];
     }
     Ok(x)
 }
 
+/// Solves a symmetric positive-definite system $A x = b$ using Cholesky factorization.
+pub fn cholesky_solve(a: &DenseMatrix, b: &[f64]) -> Result<Vec<f64>> {
+    let mut factor_buf = DenseMatrix::zeros(0, 0)?;
+    let mut scratch = LinalgScratch::new();
+    cholesky_solve_with_scratch(a, b, &mut factor_buf, &mut scratch)
+}
+
 /// Solves an overdetermined or square linear least-squares problem $\min_x \|A x - b\|_2$
-/// via Householder QR factorization.
-pub fn qr_least_squares(a: &DenseMatrix, b: &[f64]) -> Result<Vec<f64>> {
+/// via Householder QR factorization using reusable `scratch` buffers and Compact WY
+/// cache-blocked updates (`NB = 32`) whenever $n > 64$.
+pub fn qr_least_squares_with_scratch(
+    a: &DenseMatrix,
+    b: &[f64],
+    scratch: &mut LinalgScratch,
+) -> Result<Vec<f64>> {
     let m = a.nrows();
     let n = a.ncols();
     if m == 0 || n == 0 {
@@ -964,10 +1642,17 @@ pub fn qr_least_squares(a: &DenseMatrix, b: &[f64]) -> Result<Vec<f64>> {
     }
     check_slice_finite("b", b)?;
 
-    let mut r = a.data.clone();
-    let mut qty = b.to_vec();
-    let mut col_scale = vec![0.0_f64; n];
-    for (j, slot) in col_scale.iter_mut().enumerate() {
+    scratch.a_work.clear();
+    scratch.a_work.extend_from_slice(&a.data);
+    scratch.rhs_work.clear();
+    scratch.rhs_work.extend_from_slice(b);
+
+    let r = &mut scratch.a_work;
+    let qty = &mut scratch.rhs_work;
+
+    scratch.scale.resize(n, 0.0);
+    let col_scale = &mut scratch.scale;
+    for (j, slot) in col_scale.iter_mut().enumerate().take(n) {
         let mut max_abs = 0.0_f64;
         for i in 0..m {
             max_abs = max_abs.max(r[i * n + j].abs());
@@ -985,67 +1670,252 @@ pub fn qr_least_squares(a: &DenseMatrix, b: &[f64]) -> Result<Vec<f64>> {
         }
     }
     let rank_factor = (m as f64) * 1e-13;
-    // Reusable workspace buffers across all Householder steps (zero inner-loop allocations)
-    let mut v_work = vec![0.0; m];
-    let mut col_work = vec![0.0; m];
+    scratch.vec_work1.resize(m, 0.0);
+    scratch.vec_work2.resize(m.max(n), 0.0);
 
-    for k in 0..n {
-        let len = m - k;
-        let mut max_col = 0.0_f64;
-        for i in 0..len {
-            let val = r[(k + i) * n + k];
-            col_work[i] = val;
-            max_col = max_col.max(val.abs());
-        }
-        let norm = if max_col == 0.0 {
-            0.0
-        } else {
-            let inv = 1.0 / max_col;
-            let mut sq = 0.0_f64;
-            for &val in &col_work[..len] {
-                let s = val * inv;
-                sq += s * s;
-            }
-            max_col * sq.sqrt()
-        };
-        if norm <= rank_factor * col_scale[k].max(1e-300) {
-            return Err(WindsolarError::SingularMatrix {
-                context: "linalg::qr_least_squares (rank deficient)",
-            });
-        }
-        let x0 = col_work[0];
-        let alpha = if x0 >= 0.0 { -norm } else { norm };
-        let v0 = x0 - alpha;
+    if n <= DENSE_BLOCK_THRESHOLD {
+        // Row-oriented contiguous DAXPY Householder QR for n <= 64.
+        let v_work = &mut scratch.vec_work1;
+        let w_work = &mut scratch.vec_work2;
 
-        v_work[0] = 1.0;
-        let inv_v0 = 1.0 / v0;
-        for i in 1..len {
-            v_work[i] = col_work[i] * inv_v0;
-        }
-        let v_norm_sq = 1.0 + dot_raw_unrolled4(&v_work[1..len], &v_work[1..len]);
-        let beta = 2.0 / v_norm_sq;
-
-        // Apply Householder reflection to R[k..m, k..n]
-        r[k * n + k] = alpha;
-        for i in (k + 1)..m {
-            r[i * n + k] = 0.0;
-        }
-        for j in (k + 1)..n {
+        for k in 0..n {
+            let len = m - k;
+            let mut max_col = 0.0_f64;
             for i in 0..len {
-                col_work[i] = r[(k + i) * n + j];
+                let val = r[(k + i) * n + k];
+                v_work[i] = val;
+                max_col = max_col.max(val.abs());
             }
-            let dot = dot_raw_unrolled4(&v_work[..len], &col_work[..len]);
-            let factor = beta * dot;
-            for i in 0..len {
-                r[(k + i) * n + j] = col_work[i] - factor * v_work[i];
+            let norm = if max_col == 0.0 {
+                0.0
+            } else {
+                let inv = 1.0 / max_col;
+                let mut sq = 0.0_f64;
+                for &val in &v_work[..len] {
+                    let s = val * inv;
+                    sq += s * s;
+                }
+                max_col * sq.sqrt()
+            };
+            if norm <= rank_factor * col_scale[k].max(1e-300) {
+                return Err(WindsolarError::SingularMatrix {
+                    context: "linalg::qr_least_squares (rank deficient)",
+                });
+            }
+            let x0 = v_work[0];
+            let alpha = if x0 >= 0.0 { -norm } else { norm };
+            let v0 = x0 - alpha;
+
+            v_work[0] = 1.0;
+            let inv_v0 = 1.0 / v0;
+            for slot in &mut v_work[1..len] {
+                *slot *= inv_v0;
+            }
+            let v_norm_sq = 1.0 + dot_raw_unrolled4(&v_work[1..len], &v_work[1..len]);
+            let beta = 2.0 / v_norm_sq;
+
+            r[k * n + k] = alpha;
+            for i in (k + 1)..m {
+                r[i * n + k] = 0.0;
+            }
+
+            // Apply H = I - beta v v^T to trailing columns R[k..m, k+1..n] via row-major DAXPYs.
+            let trail = n - (k + 1);
+            if trail > 0 {
+                w_work[..trail].fill(0.0);
+                for (i, &vi) in v_work[..len].iter().enumerate() {
+                    if vi != 0.0 {
+                        let row = &r[(k + i) * n + k + 1..(k + i) * n + n];
+                        axpy_raw_unrolled4(&mut w_work[..trail], vi, row);
+                    }
+                }
+                for (i, &vi) in v_work[..len].iter().enumerate() {
+                    if vi != 0.0 {
+                        let row = &mut r[(k + i) * n + k + 1..(k + i) * n + n];
+                        axpy_raw_unrolled4(row, -beta * vi, &w_work[..trail]);
+                    }
+                }
+            }
+
+            // Apply to RHS using 4x-unrolled dot & DAXPY.
+            let dot_b = dot_raw_unrolled4(&v_work[..len], &qty[k..m]);
+            axpy_raw_unrolled4(&mut qty[k..m], -beta * dot_b, &v_work[..len]);
+        }
+    } else {
+        // Compact WY Cache-Blocked Householder QR (LAPACK DGEQRF + DLARFT + DLARFB).
+        for k0 in (0..n).step_by(QR_NB) {
+            let nb = (n - k0).min(QR_NB);
+            let k1 = k0 + nb;
+            let panel_rows = m - k0;
+
+            scratch.wy_v.resize(panel_rows * nb, 0.0);
+            scratch.wy_v[..panel_rows * nb].fill(0.0);
+            scratch.wy_tau.resize(nb, 0.0);
+
+            // 1. Panel Householder QR on R[k0..m, k0..k1] + RHS update.
+            for p in 0..nb {
+                let k = k0 + p;
+                let len = m - k;
+                let mut max_col = 0.0_f64;
+                for i in 0..len {
+                    let val = r[(k + i) * n + k];
+                    scratch.vec_work1[i] = val;
+                    max_col = max_col.max(val.abs());
+                }
+                let norm = if max_col == 0.0 {
+                    0.0
+                } else {
+                    let inv = 1.0 / max_col;
+                    let mut sq = 0.0_f64;
+                    for &val in &scratch.vec_work1[..len] {
+                        let s = val * inv;
+                        sq += s * s;
+                    }
+                    max_col * sq.sqrt()
+                };
+                if norm <= rank_factor * col_scale[k].max(1e-300) {
+                    return Err(WindsolarError::SingularMatrix {
+                        context: "linalg::qr_least_squares (rank deficient)",
+                    });
+                }
+                let x0 = scratch.vec_work1[0];
+                let alpha = if x0 >= 0.0 { -norm } else { norm };
+                let v0 = x0 - alpha;
+
+                scratch.vec_work1[0] = 1.0;
+                let inv_v0 = 1.0 / v0;
+                for slot in &mut scratch.vec_work1[1..len] {
+                    *slot *= inv_v0;
+                }
+                let v_norm_sq =
+                    1.0 + dot_raw_unrolled4(&scratch.vec_work1[1..len], &scratch.vec_work1[1..len]);
+                let beta = 2.0 / v_norm_sq;
+                scratch.wy_tau[p] = beta;
+
+                // Record column p of V (unit lower-triangular in panel_rows x nb).
+                for i in 0..len {
+                    scratch.wy_v[(p + i) * nb + p] = scratch.vec_work1[i];
+                }
+
+                r[k * n + k] = alpha;
+                for i in (k + 1)..m {
+                    r[i * n + k] = 0.0;
+                }
+
+                // Update remaining columns inside the panel: k+1..k1.
+                let panel_trail = k1 - (k + 1);
+                if panel_trail > 0 {
+                    scratch.vec_work2[..panel_trail].fill(0.0);
+                    for (i, &vi) in scratch.vec_work1[..len].iter().enumerate() {
+                        if vi != 0.0 {
+                            let row = &r[(k + i) * n + k + 1..(k + i) * n + k1];
+                            axpy_raw_unrolled4(&mut scratch.vec_work2[..panel_trail], vi, row);
+                        }
+                    }
+                    for (i, &vi) in scratch.vec_work1[..len].iter().enumerate() {
+                        if vi != 0.0 {
+                            let row = &mut r[(k + i) * n + k + 1..(k + i) * n + k1];
+                            axpy_raw_unrolled4(row, -beta * vi, &scratch.vec_work2[..panel_trail]);
+                        }
+                    }
+                }
+
+                // Apply to RHS directly.
+                let dot_b = dot_raw_unrolled4(&scratch.vec_work1[..len], &qty[k..m]);
+                axpy_raw_unrolled4(&mut qty[k..m], -beta * dot_b, &scratch.vec_work1[..len]);
+            }
+
+            // 2. Apply Compact WY block reflector I - V T^T V^T to trailing C = R[k0..m, k1..n].
+            if k1 < n {
+                let trail = n - k1;
+                scratch.wy_t.resize(nb * nb, 0.0);
+                scratch.wy_t[..nb * nb].fill(0.0);
+                scratch.wy_t[0] = scratch.wy_tau[0];
+
+                // Build upper-triangular T (DLARFT) for Q = I - V T V^T.
+                for j in 1..nb {
+                    let tau_j = scratch.wy_tau[j];
+                    // z[0..j] = -tau_j * V[j..panel_rows, 0..j]^T * V[j..panel_rows, j].
+                    scratch.vec_work2[..j].fill(0.0);
+                    for row_idx in j..panel_rows {
+                        let v_rj = scratch.wy_v[row_idx * nb + j];
+                        if v_rj != 0.0 {
+                            let v_row = &scratch.wy_v[row_idx * nb..row_idx * nb + j];
+                            axpy_raw_unrolled4(&mut scratch.vec_work2[..j], -tau_j * v_rj, v_row);
+                        }
+                    }
+                    // T[0..j, j] = T[0..j, 0..j] * z[0..j] (upper-triangular matvec).
+                    for i in 0..j {
+                        let dot = dot_raw_unrolled4(
+                            &scratch.wy_t[i * nb + i..i * nb + j],
+                            &scratch.vec_work2[i..j],
+                        );
+                        scratch.wy_t[i * nb + j] = dot;
+                    }
+                    scratch.wy_t[j * nb + j] = tau_j;
+                }
+
+                // Pack V^T (nb x panel_rows) contiguously for blocked GEMM W = V^T * C.
+                scratch.wy_v_t.resize(nb * panel_rows, 0.0);
+                for row_idx in 0..panel_rows {
+                    let v_row = &scratch.wy_v[row_idx * nb..(row_idx + 1) * nb];
+                    for (col_idx, &val) in v_row.iter().enumerate() {
+                        scratch.wy_v_t[col_idx * panel_rows + row_idx] = val;
+                    }
+                }
+
+                // Step A: W = V^T * C (nb x trail).
+                scratch.wy_w.resize(nb * trail, 0.0);
+                scratch.wy_w[..nb * trail].fill(0.0);
+                gemm_blocked_add(
+                    nb,
+                    trail,
+                    panel_rows,
+                    1.0,
+                    &scratch.wy_v_t[..nb * panel_rows],
+                    panel_rows,
+                    &r[k0 * n + k1..],
+                    n,
+                    &mut scratch.wy_w[..nb * trail],
+                    trail,
+                    &mut scratch.b_pack,
+                );
+
+                // Step B: W <- T^T * W in-place (j from nb-1 down to 0).
+                for j in (0..nb).rev() {
+                    let t_jj = scratch.wy_t[j * nb + j];
+                    let (w_top, w_bot) = scratch.wy_w.split_at_mut(j * trail);
+                    let w_j = &mut w_bot[..trail];
+                    for val in w_j.iter_mut() {
+                        *val *= t_jj;
+                    }
+                    for i in 0..j {
+                        let t_ij = scratch.wy_t[i * nb + j];
+                        if t_ij != 0.0 {
+                            axpy_raw_unrolled4(w_j, t_ij, &w_top[i * trail..(i + 1) * trail]);
+                        }
+                    }
+                }
+
+                // Step C: C -= V * W (panel_rows x trail) via 4x4 register-tiled blocked GEMM.
+                gemm_blocked_add(
+                    panel_rows,
+                    trail,
+                    nb,
+                    -1.0,
+                    &scratch.wy_v[..panel_rows * nb],
+                    nb,
+                    &scratch.wy_w[..nb * trail],
+                    trail,
+                    &mut r[k0 * n + k1..],
+                    n,
+                    &mut scratch.b_pack,
+                );
             }
         }
-        // Apply to RHS using 4x-unrolled dot & DAXPY
-        let dot_b = dot_raw_unrolled4(&v_work[..len], &qty[k..m]);
-        axpy_raw_unrolled4(&mut qty[k..m], -beta * dot_b, &v_work[..len]);
     }
 
-    // Back-substitution on upper-triangular R[0..n, 0..n]
+    // Back-substitution on upper-triangular R[0..n, 0..n].
     let mut x = vec![0.0; n];
     for i in (0..n).rev() {
         let dot = dot_raw_unrolled4(&r[i * n + i + 1..i * n + n], &x[i + 1..n]);
@@ -1059,6 +1929,13 @@ pub fn qr_least_squares(a: &DenseMatrix, b: &[f64]) -> Result<Vec<f64>> {
         x[i] = sum / diag;
     }
     Ok(x)
+}
+
+/// Solves an overdetermined or square linear least-squares problem $\min_x \|A x - b\|_2$
+/// via Householder QR factorization (Compact WY cache-blocked for $n > 64$).
+pub fn qr_least_squares(a: &DenseMatrix, b: &[f64]) -> Result<Vec<f64>> {
+    let mut scratch = LinalgScratch::new();
+    qr_least_squares_with_scratch(a, b, &mut scratch)
 }
 
 /// Computes eigenvalues (descending) and orthonormal eigenvectors (columns of returned
@@ -1805,5 +2682,115 @@ mod tests {
         // Student t(1) = Cauchy: CDF(1) = 0.75
         let t1 = student_t_cdf(1.0, 1.0).ok().unwrap_or(0.0);
         assert!((t1 - 0.75).abs() < 1e-13);
+    }
+
+    #[test]
+    fn blocked_dense_matmul_cholesky_lu_and_qr_above_64_match_exact() {
+        // Test non-multiple-of-4 dimensions > 64 to exercise every tile and tail branch.
+        let n = 83_usize;
+        let m = 115_usize;
+        let mut a_data = vec![0.0_f64; n * n];
+        let mut b_data = vec![0.0_f64; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                a_data[i * n + j] = ((i * 7 + j * 13) % 19) as f64 * 0.1 - 0.9;
+                b_data[i * n + j] = ((i * 11 + j * 5) % 23) as f64 * 0.1 - 1.1;
+            }
+        }
+        let a = DenseMatrix::from_vec(n, n, a_data)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let b = DenseMatrix::from_vec(n, n, b_data)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+
+        // 1. Blocked GEMM vs naive reference
+        let c = a.matmul(&b).ok().unwrap_or_else(|| unreachable!());
+        let mut max_mm_err = 0.0_f64;
+        for i in 0..n {
+            for j in 0..n {
+                let mut ref_val = 0.0;
+                for k in 0..n {
+                    ref_val += a.data[i * n + k] * b.data[k * n + j];
+                }
+                let err = (c.data[i * n + j] - ref_val).abs();
+                max_mm_err = max_mm_err.max(err);
+            }
+        }
+        assert!(max_mm_err < 1e-11, "blocked matmul err = {max_mm_err}");
+
+        // 2. Build SPD matrix S = A^T A + n * I and check blocked Cholesky & blocked LU
+        let at = a.transpose().ok().unwrap_or_else(|| unreachable!());
+        let mut spd = at.matmul(&a).ok().unwrap_or_else(|| unreachable!());
+        for i in 0..n {
+            spd.data[i * n + i] += n as f64;
+        }
+        let x_true: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.17).sin()).collect();
+        let rhs = spd.matvec(&x_true).ok().unwrap_or_else(|| unreachable!());
+
+        let mut scratch = LinalgScratch::with_capacity(m, n);
+        let mut factor_buf = DenseMatrix::zeros(0, 0)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let x_chol = cholesky_solve_with_scratch(&spd, &rhs, &mut factor_buf, &mut scratch)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let x_lu = lu_solve_with_scratch(&spd, &rhs, &mut scratch)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+
+        // Verify L * L^T == S
+        let lt = factor_buf
+            .transpose()
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let mut recon = DenseMatrix::zeros(0, 0)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        factor_buf
+            .matmul_into_with_scratch(&lt, &mut recon, &mut scratch)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        for i in 0..(n * n) {
+            assert!((recon.data[i] - spd.data[i]).abs() < 1e-10);
+        }
+        for i in 0..n {
+            assert!(
+                (x_chol[i] - x_true[i]).abs() < 1e-11,
+                "chol mismatch at {i}: {} vs {}",
+                x_chol[i],
+                x_true[i]
+            );
+            assert!(
+                (x_lu[i] - x_true[i]).abs() < 1e-11,
+                "lu mismatch at {i}: {} vs {}",
+                x_lu[i],
+                x_true[i]
+            );
+        }
+
+        // 3. Overdetermined Compact WY blocked QR (115 x 83)
+        let mut rect_data = vec![0.0_f64; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let base = (((i * 17 + j * 29) % 31) as f64 - 15.0) * 0.05;
+                rect_data[i * n + j] = if i == j { base + 5.0 } else { base };
+            }
+        }
+        let rect = DenseMatrix::from_vec(m, n, rect_data)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let y_exact = rect.matvec(&x_true).ok().unwrap_or_else(|| unreachable!());
+        let x_qr = qr_least_squares_with_scratch(&rect, &y_exact, &mut scratch)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        for i in 0..n {
+            assert!(
+                (x_qr[i] - x_true[i]).abs() < 1e-10,
+                "qr mismatch at {i}: {} vs {}",
+                x_qr[i],
+                x_true[i]
+            );
+        }
     }
 }

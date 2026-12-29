@@ -1119,8 +1119,336 @@ pub(crate) struct SiteSeriesRef<'a> {
     pub dt_hours: f64,
 }
 
+/// Fuses Hirth (2013) market-metric computation and minimal-wrap circular prefix-sum
+/// construction into a single pass over `(generation_mw, price_usd_mwh)` using reusable `pref_out`.
+fn compute_metrics_and_prefix_into(
+    generation_mw: &[f64],
+    price_usd_mwh: &[f64],
+    capacity_mw: f64,
+    dt_hours: f64,
+    max_wrap: usize,
+    pref_out: &mut Vec<[f64; 3]>,
+) -> Result<MarketMetrics> {
+    let t_obs = generation_mw.len();
+    if t_obs == 0 {
+        return Err(WindsolarError::EmptySeries {
+            context: "economics::compute_market_metrics",
+        });
+    }
+    if price_usd_mwh.len() != t_obs {
+        return Err(WindsolarError::DimensionMismatch {
+            expected: t_obs,
+            actual: price_usd_mwh.len(),
+            context: "economics::compute_market_metrics",
+        });
+    }
+    check_positive("capacity_mw", capacity_mw)?;
+    check_positive("dt_hours", dt_hours)?;
+
+    let wrap = max_wrap.min(t_obs);
+    let target_len = t_obs + wrap + 1;
+    pref_out.clear();
+    pref_out.reserve(target_len);
+    pref_out.push([0.0, 0.0, 0.0]);
+
+    let mut sum_energy = KahanSum::new();
+    let mut sum_rev = KahanSum::new();
+    let mut sum_price = KahanSum::new();
+    let mut sum_curt_delta = KahanSum::new();
+    let mut neg_hours = 0_usize;
+    let mut bv = BivariateWelford::new();
+
+    for (idx, (&g, &p)) in generation_mw.iter().zip(price_usd_mwh.iter()).enumerate() {
+        if !g.is_finite() {
+            return Err(WindsolarError::NonFiniteValue {
+                field: "generation_mw",
+                index: Some(idx),
+            });
+        }
+        if !p.is_finite() {
+            return Err(WindsolarError::NonFiniteValue {
+                field: "price_usd_mwh",
+                index: Some(idx),
+            });
+        }
+        if g < 0.0 {
+            return Err(WindsolarError::InvalidInput {
+                field: "generation_mw",
+                reason: format!("negative generation {g} at index {idx}"),
+            });
+        }
+        let e = g * dt_hours;
+        sum_energy.add(e);
+        sum_rev.add(e * p);
+        sum_price.add(p);
+        if p < 0.0 {
+            neg_hours += 1;
+            sum_curt_delta.add(e * (-p));
+        }
+        bv.push(g, p);
+        pref_out.push([sum_energy.total(), sum_rev.total(), sum_price.total()]);
+    }
+
+    let total_generation_mwh = sum_energy.total();
+    if total_generation_mwh <= 0.0 {
+        return Err(WindsolarError::InvalidInput {
+            field: "generation_mw",
+            reason: "total generation is zero; capture price is undefined".to_string(),
+        });
+    }
+    let total_revenue_usd = sum_rev.total();
+    let total_price = sum_price.total();
+
+    // Continue prefix sums only for the required wrap window (e.g., 168 h instead of 8,760 h).
+    if wrap > 0 {
+        let mut acc_e = sum_energy;
+        let mut acc_r = sum_rev;
+        let mut acc_p = sum_price;
+        for (&g, &p) in generation_mw[..wrap]
+            .iter()
+            .zip(price_usd_mwh[..wrap].iter())
+        {
+            let e = g * dt_hours;
+            acc_e.add(e);
+            acc_r.add(e * p);
+            acc_p.add(p);
+            pref_out.push([acc_e.total(), acc_r.total(), acc_p.total()]);
+        }
+    }
+
+    let capacity_factor = total_generation_mwh / (capacity_mw * (t_obs as f64) * dt_hours);
+    let baseload_price_usd_mwh = total_price / (t_obs as f64);
+    let capture_price_usd_mwh = total_revenue_usd / total_generation_mwh;
+    let value_factor = if baseload_price_usd_mwh.abs() <= 1e-15 {
+        None
+    } else {
+        Some(capture_price_usd_mwh / baseload_price_usd_mwh)
+    };
+    let profile_cost_usd_mwh = baseload_price_usd_mwh - capture_price_usd_mwh;
+    let gen_price_correlation = bv.correlation();
+
+    Ok(MarketMetrics {
+        n_hours: t_obs,
+        total_generation_mwh,
+        total_revenue_usd,
+        capacity_factor,
+        baseload_price_usd_mwh,
+        capture_price_usd_mwh,
+        value_factor,
+        profile_cost_usd_mwh,
+        gen_price_correlation,
+        negative_price_hours: neg_hours,
+        curtailed_revenue_delta_usd: sum_curt_delta.total(),
+    })
+}
+
+/// Builds a precomputed single-load block-sum delta table `delta[s] = pref[s + block_len] - pref[s]`
+/// for `s in 0..count`, halving random memory loads inside the bootstrap inner loop.
+#[inline]
+fn build_block_delta_table(
+    pref: &[[f64; 3]],
+    block_len: usize,
+    count: usize,
+    out: &mut Vec<[f64; 3]>,
+) {
+    out.clear();
+    out.reserve(count);
+    for s in 0..count {
+        let ps = pref[s];
+        let pe = pref[s + block_len];
+        out.push([pe[0] - ps[0], pe[1] - ps[1], pe[2] - ps[2]]);
+    }
+}
+
+/// Reusable per-worker L2-resident scratch workspace for zero-allocation site-parallel bootstrapping.
+struct BootstrapSiteWorkspace {
+    pref: Vec<[f64; 3]>,
+    block_delta: Vec<[f64; 3]>,
+    draws_cf: Vec<f64>,
+    draws_ar: Vec<f64>,
+    draws_npv: Vec<f64>,
+    draws_pc: Vec<f64>,
+    draws_vf: Vec<f64>,
+}
+
+impl BootstrapSiteWorkspace {
+    fn new(b: usize) -> Self {
+        Self {
+            pref: Vec::new(),
+            block_delta: Vec::new(),
+            draws_cf: Vec::with_capacity(b),
+            draws_ar: Vec::with_capacity(b),
+            draws_npv: Vec::with_capacity(b),
+            draws_pc: Vec::with_capacity(b),
+            draws_vf: Vec::with_capacity(b),
+        }
+    }
+
+    fn clear_draws(&mut self) {
+        self.draws_cf.clear();
+        self.draws_ar.clear();
+        self.draws_npv.clear();
+        self.draws_pc.clear();
+        self.draws_vf.clear();
+    }
+}
+
+/// Evaluates all `b` replications of a fixed-block-length schedule (CircularBlock or MovingBlock)
+/// for one site using a single-load L2-resident `block_delta` table and 4x-unrolled accumulators.
+#[allow(clippy::too_many_arguments)]
+fn eval_site_fixed_block_all_reps(
+    starts: &[u32],
+    n_reps: usize,
+    horizon: usize,
+    blocks_per_year: usize,
+    full_blocks: usize,
+    rem_len: usize,
+    weights: &YearWeights,
+    capacity_mw: f64,
+    dt_hours: f64,
+    hours_per_year: usize,
+    ws: &mut BootstrapSiteWorkspace,
+) {
+    ws.clear_draws();
+    let pref = &ws.pref;
+    let block_delta = &ws.block_delta;
+    let total_hours = (horizon * hours_per_year) as f64;
+    let inv_cap_hours = 1.0 / (capacity_mw * total_hours * dt_hours);
+    let inv_horizon = 1.0 / (horizon as f64);
+    let inv_total_hours = 1.0 / total_hours;
+
+    for rep in 0..n_reps {
+        let rep_base = rep * horizon * blocks_per_year;
+        let mut tot_energy = KahanSum::new();
+        let mut tot_rev = KahanSum::new();
+        let mut tot_npv = KahanSum::new();
+        let mut tot_price = KahanSum::new();
+
+        for y in 0..horizon {
+            let y_base = rep_base + y * blocks_per_year;
+            let mut e0 = 0.0_f64;
+            let mut e1 = 0.0_f64;
+            let mut e2 = 0.0_f64;
+            let mut e3 = 0.0_f64;
+            let mut r0 = 0.0_f64;
+            let mut r1 = 0.0_f64;
+            let mut r2 = 0.0_f64;
+            let mut r3 = 0.0_f64;
+            let mut p0 = 0.0_f64;
+            let mut p1 = 0.0_f64;
+            let mut p2 = 0.0_f64;
+            let mut p3 = 0.0_f64;
+
+            let mut k = 0;
+            while k + 4 <= full_blocks {
+                let d0 = block_delta[starts[y_base + k] as usize];
+                let d1 = block_delta[starts[y_base + k + 1] as usize];
+                let d2 = block_delta[starts[y_base + k + 2] as usize];
+                let d3 = block_delta[starts[y_base + k + 3] as usize];
+
+                e0 += d0[0];
+                e1 += d1[0];
+                e2 += d2[0];
+                e3 += d3[0];
+
+                r0 += d0[1];
+                r1 += d1[1];
+                r2 += d2[1];
+                r3 += d3[1];
+
+                p0 += d0[2];
+                p1 += d1[2];
+                p2 += d2[2];
+                p3 += d3[2];
+                k += 4;
+            }
+            let mut e_tail = 0.0_f64;
+            let mut r_tail = 0.0_f64;
+            let mut p_tail = 0.0_f64;
+            while k < full_blocks {
+                let d = block_delta[starts[y_base + k] as usize];
+                e_tail += d[0];
+                r_tail += d[1];
+                p_tail += d[2];
+                k += 1;
+            }
+            if rem_len > 0 {
+                let s_rem = starts[y_base + full_blocks] as usize;
+                let ps = pref[s_rem];
+                let pe = pref[s_rem + rem_len];
+                e_tail += pe[0] - ps[0];
+                r_tail += pe[1] - ps[1];
+                p_tail += pe[2] - ps[2];
+            }
+
+            let yr_e = ((e0 + e1) + (e2 + e3)) + e_tail;
+            let yr_r = ((r0 + r1) + (r2 + r3)) + r_tail;
+            let yr_p = ((p0 + p1) + (p2 + p3)) + p_tail;
+
+            let deg = weights.degrad[y];
+            let e_y = yr_e * deg;
+            let r_y = yr_r * deg;
+            tot_energy.add(e_y);
+            tot_rev.add(r_y);
+            tot_npv.add(r_y * weights.discount[y]);
+            tot_price.add(yr_p);
+        }
+
+        let e_sum = tot_energy.total();
+        let r_sum = tot_rev.total();
+        let npv = tot_npv.total();
+        let cf = e_sum * inv_cap_hours;
+        let annual_rev = r_sum * inv_horizon;
+        let p_cap = if e_sum > 0.0 { r_sum / e_sum } else { 0.0 };
+        let p_base = tot_price.total() * inv_total_hours;
+        let vf = if p_base.abs() > 1e-15 {
+            p_cap / p_base
+        } else {
+            0.0
+        };
+        ws.draws_cf.push(cf);
+        ws.draws_ar.push(annual_rev);
+        ws.draws_npv.push(npv);
+        ws.draws_pc.push(p_cap);
+        ws.draws_vf.push(vf);
+    }
+}
+
+/// Evaluates `SiteRiskResult` from a `BootstrapSiteWorkspace`, keeping `draws_ar` and `draws_npv`
+/// intact by copying them out before sorting in-place (zero allocation of extra `cf`/`pc`/`vf` vecs).
+fn finalize_workspace_site_risk(
+    site_id: String,
+    baseline_metrics: MarketMetrics,
+    ws: &mut BootstrapSiteWorkspace,
+) -> Result<(SiteRiskResult, Vec<f64>, Vec<f64>)> {
+    let ar_unsorted = ws.draws_ar.clone();
+    let npv_unsorted = ws.draws_npv.clone();
+    let capacity_factor_risk = summarize_risk_quantiles_in_place(&mut ws.draws_cf)?;
+    let annual_revenue_risk = summarize_risk_quantiles_in_place(&mut ws.draws_ar)?;
+    let horizon_npv_risk = summarize_risk_quantiles_in_place(&mut ws.draws_npv)?;
+    let capture_price_risk = summarize_risk_quantiles_in_place(&mut ws.draws_pc)?;
+    let value_factor_risk = summarize_risk_quantiles_in_place(&mut ws.draws_vf)?;
+    let p90_to_p50_ratio = if horizon_npv_risk.p50.abs() > 1e-15 {
+        horizon_npv_risk.p90 / horizon_npv_risk.p50
+    } else {
+        0.0
+    };
+    let sr = SiteRiskResult {
+        site_id,
+        baseline_metrics,
+        capacity_factor_risk,
+        annual_revenue_risk,
+        horizon_npv_risk,
+        capture_price_risk,
+        value_factor_risk,
+        p90_to_p50_ratio,
+    };
+    Ok((sr, npv_unsorted, ar_unsorted))
+}
+
 /// Runs the 30-year block bootstrap in parallel across $S$ sites via `std::thread::scope`
-/// with zero-copy borrowed slices, cache-tiled flat buffers, and parallel quantile reduction.
+/// with zero-copy borrowed slices, fused single-pass metrics+prefix construction,
+/// L2-resident per-worker `BlockDelta` workspaces, and bitwise determinism across thread counts.
 pub(crate) fn bootstrap_portfolio_risk_borrowed(
     sites: &[SiteSeriesRef<'_>],
     config: &BootstrapConfig,
@@ -1133,6 +1461,11 @@ pub(crate) fn bootstrap_portfolio_risk_borrowed(
 
     let n_sites = sites.len();
     let t_obs_0 = sites[0].generation_mw.len();
+    if t_obs_0 == 0 {
+        return Err(WindsolarError::EmptySeries {
+            context: "economics::bootstrap_portfolio_risk",
+        });
+    }
     if config.synchronize_sites {
         for site in sites.iter().skip(1) {
             if site.generation_mw.len() != t_obs_0 {
@@ -1143,9 +1476,183 @@ pub(crate) fn bootstrap_portfolio_risk_borrowed(
                 });
             }
         }
+        validate_bootstrap_config(config, t_obs_0)?;
     }
 
-    // Parallel validation + baseline metrics + O(1) interleaved prefix tables across sites
+    let weights = YearWeights::new(config);
+    let b = config.n_replications;
+
+    // Fast cache-resident site-parallel path for synchronized fixed-block bootstraps
+    // (CircularBlock, MovingBlock): shares one compact schedule table in L3 cache and keeps
+    // each worker's prefix + BlockDelta table (~420 KiB) 100% L2-resident across all B reps!
+    if config.synchronize_sites {
+        let fixed_block_opt = match config.method {
+            BootstrapMethod::CircularBlock { block_len_hours } => Some((block_len_hours, true)),
+            BootstrapMethod::MovingBlock { block_len_hours } => Some((block_len_hours, false)),
+            BootstrapMethod::AnnualCalendarBlock => Some((config.hours_per_year, false)),
+            BootstrapMethod::StationaryBlock { .. } => None,
+        };
+
+        if let Some((block_len, is_circular)) = fixed_block_opt {
+            let full_blocks = config.hours_per_year / block_len;
+            let rem_len = config.hours_per_year % block_len;
+            let blocks_per_year = full_blocks + usize::from(rem_len > 0);
+            let total_starts = b
+                .saturating_mul(config.horizon_years)
+                .saturating_mul(blocks_per_year);
+
+            // Guard against pathological huge schedule tables; otherwise precompute once in L3.
+            if total_starts <= 16_000_000 {
+                let bound = if is_circular {
+                    t_obs_0
+                } else {
+                    t_obs_0 - block_len + 1
+                };
+                let max_wrap = if is_circular { block_len } else { 0 };
+                let is_annual = matches!(config.method, BootstrapMethod::AnnualCalendarBlock);
+                let n_cal_years = t_obs_0 / config.hours_per_year;
+
+                let mut starts = Vec::with_capacity(total_starts);
+                for rep in 0..b {
+                    let mut rng = Xoshiro256PlusPlus::from_seed_and_stream(config.seed, rep as u64);
+                    for _ in 0..config.horizon_years {
+                        for _ in 0..blocks_per_year {
+                            let s = if is_annual {
+                                rng.next_usize_bounded(n_cal_years)? * config.hours_per_year
+                            } else {
+                                rng.next_usize_bounded(bound)?
+                            };
+                            starts.push(s as u32);
+                        }
+                    }
+                }
+                let starts_ref = &starts;
+                let weights_ref = &weights;
+
+                struct SiteChunkEntry {
+                    risk: SiteRiskResult,
+                    npv: Vec<f64>,
+                    ar: Vec<f64>,
+                }
+
+                let n_threads = resolve_num_threads(config.num_threads, n_sites);
+                let chunk_size = n_sites.div_ceil(n_threads);
+                let site_chunks: Result<Vec<Vec<SiteChunkEntry>>> = thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(n_threads);
+                    for t in 0..n_threads {
+                        let start_s = t * chunk_size;
+                        if start_s >= n_sites {
+                            break;
+                        }
+                        let end_s = (start_s + chunk_size).min(n_sites);
+                        let sites_sub = &sites[start_s..end_s];
+                        handles.push(scope.spawn(move || -> Result<Vec<SiteChunkEntry>> {
+                            let mut ws = BootstrapSiteWorkspace::new(b);
+                            let mut out = Vec::with_capacity(end_s - start_s);
+                            for site in sites_sub {
+                                let bm = compute_metrics_and_prefix_into(
+                                    site.generation_mw,
+                                    site.price_usd_mwh,
+                                    site.capacity_mw,
+                                    site.dt_hours,
+                                    max_wrap,
+                                    &mut ws.pref,
+                                )?;
+                                let delta_count = if is_circular {
+                                    t_obs_0
+                                } else {
+                                    t_obs_0 - block_len + 1
+                                };
+                                build_block_delta_table(
+                                    &ws.pref,
+                                    block_len,
+                                    delta_count,
+                                    &mut ws.block_delta,
+                                );
+                                eval_site_fixed_block_all_reps(
+                                    starts_ref,
+                                    b,
+                                    config.horizon_years,
+                                    blocks_per_year,
+                                    full_blocks,
+                                    rem_len,
+                                    weights_ref,
+                                    site.capacity_mw,
+                                    site.dt_hours,
+                                    config.hours_per_year,
+                                    &mut ws,
+                                );
+                                let (sr, npv_v, ar_v) = finalize_workspace_site_risk(
+                                    site.site_id.to_string(),
+                                    bm,
+                                    &mut ws,
+                                )?;
+                                out.push(SiteChunkEntry {
+                                    risk: sr,
+                                    npv: npv_v,
+                                    ar: ar_v,
+                                });
+                            }
+                            Ok(out)
+                        }));
+                    }
+                    let mut collected = Vec::with_capacity(handles.len());
+                    for h in handles {
+                        let res = h.join().map_err(|_| {
+                            WindsolarError::IoError(
+                                "bootstrap site worker thread panicked".to_string(),
+                            )
+                        })??;
+                        collected.push(res);
+                    }
+                    Ok(collected)
+                });
+
+                // Accumulate portfolio NPV and annual revenue in exact site order 0..n_sites
+                // for bitwise determinism across any thread count.
+                let mut port_npv_acc = vec![KahanSum::new(); b];
+                let mut port_ar_acc = vec![KahanSum::new(); b];
+                let mut site_results = Vec::with_capacity(n_sites);
+                let mut sum_standalone_p90 = KahanSum::new();
+
+                for chunk in site_chunks? {
+                    for entry in chunk {
+                        for rep in 0..b {
+                            port_npv_acc[rep].add(entry.npv[rep]);
+                            port_ar_acc[rep].add(entry.ar[rep]);
+                        }
+                        sum_standalone_p90.add(entry.risk.horizon_npv_risk.p90);
+                        site_results.push(entry.risk);
+                    }
+                }
+
+                let mut all_port_npv: Vec<f64> = port_npv_acc.iter().map(KahanSum::total).collect();
+                let mut all_port_ar: Vec<f64> = port_ar_acc.iter().map(KahanSum::total).collect();
+                let portfolio_npv_risk = summarize_risk_quantiles_in_place(&mut all_port_npv)?;
+                let portfolio_annual_revenue_risk =
+                    summarize_risk_quantiles_in_place(&mut all_port_ar)?;
+                let sum_standalone_p90_npv_usd = sum_standalone_p90.total();
+                let diversification_benefit_p90_usd =
+                    portfolio_npv_risk.p90 - sum_standalone_p90_npv_usd;
+                let portfolio_p90_to_p50_ratio = if portfolio_npv_risk.p50.abs() > 1e-15 {
+                    portfolio_npv_risk.p90 / portfolio_npv_risk.p50
+                } else {
+                    0.0
+                };
+
+                return Ok(PortfolioRiskResult {
+                    site_results,
+                    portfolio_npv_risk,
+                    portfolio_annual_revenue_risk,
+                    sum_standalone_p90_npv_usd,
+                    diversification_benefit_p90_usd,
+                    portfolio_p90_to_p50_ratio,
+                });
+            }
+        }
+    }
+
+    // General path (StationaryBlock, very large fixed-block schedule tables, or unsynchronized sites).
     let prep_threads = if n_sites >= 4 {
         resolve_num_threads(config.num_threads, n_sites)
     } else {
@@ -1226,9 +1733,6 @@ pub(crate) fn bootstrap_portfolio_risk_borrowed(
         }
         (baselines, prefixes)
     };
-
-    let weights = YearWeights::new(config);
-    let b = config.n_replications;
 
     if config.synchronize_sites {
         // Partition replications across worker threads; tile each worker's replications in

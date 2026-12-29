@@ -13,6 +13,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use crate::error::{
     check_finite, check_non_negative, check_positive, check_range, Result, WindsolarError,
 };
+use crate::linalg::KahanSum;
 
 /// Standard solar constant $G_{\text{sc}}$ in $\text{W}\,\text{m}^{-2}$
 /// (Duffie & Beckman 2013, Eq. 1.4.1a).
@@ -862,6 +863,136 @@ pub fn simulate_solar_hour(
     })
 }
 
+/// Precomputed UTC solar ephemeris table shared across multiple sites with identical
+/// `(day_of_year, hour_utc)` timestamps, eliminating redundant per-site `sin_cos` and
+/// angle-wrapping calls across large multi-site fleets while maintaining IEEE-754 parity.
+#[derive(Debug, Clone)]
+pub struct SolarEphemerisTable {
+    solar_constant_w_m2: f64,
+    fractional_day_angle: bool,
+    day_of_year: Vec<u16>,
+    hour_utc: Vec<f64>,
+    g_on: Vec<f64>,
+    sin_dec: Vec<f64>,
+    cos_dec: Vec<f64>,
+    sin_omega0: Vec<f64>,
+    cos_omega0: Vec<f64>,
+}
+
+impl SolarEphemerisTable {
+    /// Builds a validated UTC ephemeris table for `(day_of_year, hour_utc)` under `pos_config`.
+    pub fn build(
+        day_of_year: &[u16],
+        hour_utc: &[f64],
+        pos_config: &SolarPositionConfig,
+    ) -> Result<Self> {
+        let n = day_of_year.len();
+        if hour_utc.len() != n {
+            return Err(WindsolarError::DimensionMismatch {
+                expected: n,
+                actual: hour_utc.len(),
+                context: "SolarEphemerisTable::build",
+            });
+        }
+        check_positive("solar_constant_w_m2", pos_config.solar_constant_w_m2)?;
+
+        let mut g_on = Vec::with_capacity(n);
+        let mut sin_dec = Vec::with_capacity(n);
+        let mut cos_dec = Vec::with_capacity(n);
+        let mut sin_omega0 = Vec::with_capacity(n);
+        let mut cos_omega0 = Vec::with_capacity(n);
+
+        for (&doy, &hr) in day_of_year.iter().zip(hour_utc.iter()) {
+            if !(1..=366).contains(&doy) {
+                return Err(WindsolarError::OutOfRange {
+                    field: "day_of_year",
+                    value: f64::from(doy),
+                    min: 1.0,
+                    max: 366.0,
+                });
+            }
+            check_finite("hour_utc", hr)?;
+            if !(0.0..24.0).contains(&hr) {
+                return Err(WindsolarError::OutOfRange {
+                    field: "hour_utc",
+                    value: hr,
+                    min: 0.0,
+                    max: 24.0,
+                });
+            }
+
+            let d_f = f64::from(doy);
+            let day_angle = if pos_config.fractional_day_angle {
+                (2.0 * PI / 365.0) * (d_f - 1.0 + (hr - 12.0) / 24.0)
+            } else {
+                (2.0 * PI / 365.0) * (d_f - 1.0)
+            };
+            let (sin_b, cos_b) = day_angle.sin_cos();
+            let sin_2b = 2.0 * sin_b * cos_b;
+            let cos_2b = cos_b * cos_b - sin_b * sin_b;
+            let sin_3b = sin_2b * cos_b + cos_2b * sin_b;
+            let cos_3b = cos_2b * cos_b - sin_2b * sin_b;
+
+            let e0 = 1.000_110
+                + 0.034_221 * cos_b
+                + 0.001_280 * sin_b
+                + 0.000_719 * cos_2b
+                + 0.000_077 * sin_2b;
+            let dec = 0.006_918 - 0.399_912 * cos_b + 0.070_257 * sin_b - 0.006_758 * cos_2b
+                + 0.000_907 * sin_2b
+                - 0.002_697 * cos_3b
+                + 0.001_480 * sin_3b;
+            let eot = 229.18
+                * (0.000_075 + 0.001_868 * cos_b
+                    - 0.032_077 * sin_b
+                    - 0.014_615 * cos_2b
+                    - 0.040_89 * sin_2b);
+
+            let (sd, cd) = dec.sin_cos();
+            // Prime-meridian (lon = 0) hour angle; site longitude rotates via exact angle addition.
+            let omega0 = (PI / 180.0) * ((60.0 * hr + eot) / 4.0 - 180.0);
+            let (so, co) = omega0.sin_cos();
+
+            g_on.push(pos_config.solar_constant_w_m2 * e0);
+            sin_dec.push(sd);
+            cos_dec.push(cd);
+            sin_omega0.push(so);
+            cos_omega0.push(co);
+        }
+
+        Ok(Self {
+            solar_constant_w_m2: pos_config.solar_constant_w_m2,
+            fractional_day_angle: pos_config.fractional_day_angle,
+            day_of_year: day_of_year.to_vec(),
+            hour_utc: hour_utc.to_vec(),
+            g_on,
+            sin_dec,
+            cos_dec,
+            sin_omega0,
+            cos_omega0,
+        })
+    }
+
+    /// Returns `true` if `day_of_year`, `hour_utc`, and ephemeris settings match this table.
+    #[must_use]
+    pub fn matches(
+        &self,
+        day_of_year: &[u16],
+        hour_utc: &[f64],
+        pos_config: &SolarPositionConfig,
+    ) -> bool {
+        self.fractional_day_angle == pos_config.fractional_day_angle
+            && self.solar_constant_w_m2.to_bits() == pos_config.solar_constant_w_m2.to_bits()
+            && self.day_of_year.as_slice() == day_of_year
+            && self.hour_utc.len() == hour_utc.len()
+            && self
+                .hour_utc
+                .iter()
+                .zip(hour_utc.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+}
+
 /// Pre-validated and precomputed site-invariant solar constants for high-throughput
 /// multi-hour batch simulation across 8,760+ hours with zero inner-loop allocations
 /// or redundant transcendental calls.
@@ -872,6 +1003,8 @@ pub struct PreparedSolarSite {
     bennett_press_factor: f64,
     sin_phi: f64,
     cos_phi: f64,
+    sin_lon: f64,
+    cos_lon: f64,
     lon_4min: f64,
     solar_constant_w_m2: f64,
     fractional_day_angle: bool,
@@ -940,6 +1073,7 @@ impl PreparedSolarSite {
 
         let phi = location.latitude_deg.to_radians();
         let (sin_phi, cos_phi) = phi.sin_cos();
+        let (sin_lon, cos_lon) = location.longitude_deg.to_radians().sin_cos();
         let beta = spec.array_geometry.tilt_deg.to_radians();
         let (sin_beta, cos_beta) = beta.sin_cos();
         let (sin_gamma_p, cos_gamma_p) = spec.array_geometry.azimuth_deg.to_radians().sin_cos();
@@ -953,6 +1087,8 @@ impl PreparedSolarSite {
             bennett_press_factor: (pressure_pa / 101_000.0) * 283.15,
             sin_phi,
             cos_phi,
+            sin_lon,
+            cos_lon,
             lon_4min: 4.0 * location.longitude_deg,
             solar_constant_w_m2: pos_config.solar_constant_w_m2,
             fractional_day_angle: pos_config.fractional_day_angle,
@@ -1091,12 +1227,15 @@ impl PreparedSolarSite {
             }
         };
 
-        // Decompose GHI -> (DNI, DHI)
-        let (dni_w_m2, dhi_w_m2) = match self.decomp_model {
-            DecompositionModel::Erbs => {
-                if cos_z <= 0.0 {
-                    (0.0, 0.0)
-                } else {
+        // When sun is below or at the horizon, beam and sky diffuse vanish identically;
+        // only ground-reflected diffuse remains (zero sqrt/azimuth math needed).
+        let poa_ground = ghi_w_m2 * self.ground_albedo_factor;
+        let poa_eff = if cos_z <= 0.0 {
+            poa_ground
+        } else {
+            // Decompose GHI -> (DNI, DHI)
+            let (dni_w_m2, dhi_w_m2) = match self.decomp_model {
+                DecompositionModel::Erbs => {
                     let mu = cos_z.max(DEFAULT_MIN_COS_ZENITH);
                     let kt = (ghi_w_m2 / (g_on * mu)).clamp(0.0, 1.0);
                     let kd_model = if kt <= 0.22 {
@@ -1114,77 +1253,69 @@ impl PreparedSolarSite {
                         (dni_raw, dhi_init)
                     }
                 }
-            }
-            DecompositionModel::Disc => {
-                let app_z = apparent_zenith_rad_opt.unwrap_or_else(|| cos_z.acos());
-                let apparent_zenith_deg = app_z.to_degrees();
-                if cos_z <= 0.0 || apparent_zenith_deg >= 90.0 {
-                    (0.0, 0.0)
-                } else {
-                    let am_r = air_mass_kasten_young(apparent_zenith_deg)?;
-                    let am_abs = am_r * self.pressure_over_std;
-                    let _ = self.pressure_pa;
-                    let mu = cos_z.max(DEFAULT_MIN_COS_ZENITH);
-                    let kt = (ghi_w_m2 / (g_on * mu)).clamp(0.0, 1.0);
-                    let am_poly = am_abs.min(12.0);
-                    let k_nc = 0.866
-                        + am_poly
-                            * (-0.122
-                                + am_poly
-                                    * (0.0121 + am_poly * (-0.000_653 + 0.000_014_4 * am_poly)));
-                    let (a, b, c) = if kt <= 0.60 {
-                        (
-                            0.512 + kt * (-1.56 + kt * (2.286 - 2.222 * kt)),
-                            0.370 + 0.962 * kt,
-                            -0.280 + kt * (0.932 - 2.048 * kt),
-                        )
+                DecompositionModel::Disc => {
+                    let app_z = apparent_zenith_rad_opt.unwrap_or_else(|| cos_z.acos());
+                    let apparent_zenith_deg = app_z.to_degrees();
+                    if apparent_zenith_deg >= 90.0 {
+                        (0.0, 0.0)
                     } else {
-                        (
-                            -5.743 + kt * (21.77 + kt * (-27.49 + 11.56 * kt)),
-                            41.40 + kt * (-118.5 + kt * (66.05 + 31.90 * kt)),
-                            -47.01 + kt * (184.2 + kt * (-222.0 + 73.81 * kt)),
-                        )
-                    };
-                    let kn = (k_nc - (a + b * (c * am_abs).exp())).max(0.0);
-                    let dni = (g_on * kn).min(ghi_w_m2 / mu);
-                    let dhi = (ghi_w_m2 - dni * cos_z).max(0.0);
-                    (dni, dhi)
+                        let am_r = air_mass_kasten_young(apparent_zenith_deg)?;
+                        let am_abs = am_r * self.pressure_over_std;
+                        let _ = self.pressure_pa;
+                        let mu = cos_z.max(DEFAULT_MIN_COS_ZENITH);
+                        let kt = (ghi_w_m2 / (g_on * mu)).clamp(0.0, 1.0);
+                        let am_poly = am_abs.min(12.0);
+                        let k_nc = 0.866
+                            + am_poly
+                                * (-0.122
+                                    + am_poly
+                                        * (0.0121
+                                            + am_poly * (-0.000_653 + 0.000_014_4 * am_poly)));
+                        let (a, b, c) = if kt <= 0.60 {
+                            (
+                                0.512 + kt * (-1.56 + kt * (2.286 - 2.222 * kt)),
+                                0.370 + 0.962 * kt,
+                                -0.280 + kt * (0.932 - 2.048 * kt),
+                            )
+                        } else {
+                            (
+                                -5.743 + kt * (21.77 + kt * (-27.49 + 11.56 * kt)),
+                                41.40 + kt * (-118.5 + kt * (66.05 + 31.90 * kt)),
+                                -47.01 + kt * (184.2 + kt * (-222.0 + 73.81 * kt)),
+                            )
+                        };
+                        let kn = (k_nc - (a + b * (c * am_abs).exp())).max(0.0);
+                        let dni = (g_on * kn).min(ghi_w_m2 / mu);
+                        let dhi = (ghi_w_m2 - dni * cos_z).max(0.0);
+                        (dni, dhi)
+                    }
                 }
+            };
+
+            // Direct algebraic evaluation of cos(azimuth_rad - gamma_p_rad) avoids atan2 + cos.
+            let y_s = -cos_dec * sin_omega;
+            let x_s = self.cos_phi * sin_dec - self.sin_phi * cos_dec * cos_omega;
+            let r2 = x_s * x_s + y_s * y_s;
+            let cos_az_diff = if r2 < 1e-30 {
+                -self.cos_gamma_p
+            } else {
+                (x_s * self.cos_gamma_p + y_s * self.sin_gamma_p) / r2.sqrt()
+            };
+
+            let cos_aoi =
+                (cos_z * self.cos_beta + sin_z * self.sin_beta * cos_az_diff).clamp(-1.0, 1.0);
+            let cos_aoi_pos = cos_aoi.max(0.0);
+            let poa_direct = dni_w_m2 * cos_aoi_pos;
+            let ai = (dni_w_m2 / g_on).clamp(0.0, 1.0);
+            let rb = cos_aoi_pos / cos_z.max(self.cos_z_cap);
+            let poa_sky = dhi_w_m2 * (ai * rb + (1.0 - ai) * self.half_one_plus_cos_beta);
+
+            if self.apply_iam {
+                let iam = incidence_angle_modifier_physical(cos_aoi.acos())?;
+                poa_direct * iam + poa_sky + poa_ground
+            } else {
+                poa_direct + (poa_sky + poa_ground)
             }
-        };
-
-        // Direct algebraic evaluation of cos(azimuth_rad - gamma_p_rad) avoids atan2 + cos.
-        let y_s = -cos_dec * sin_omega;
-        let x_s = self.cos_phi * sin_dec - self.sin_phi * cos_dec * cos_omega;
-        let r2 = x_s * x_s + y_s * y_s;
-        let cos_az_diff = if r2 < 1e-30 {
-            -self.cos_gamma_p
-        } else {
-            (x_s * self.cos_gamma_p + y_s * self.sin_gamma_p) / r2.sqrt()
-        };
-
-        let cos_aoi =
-            (cos_z * self.cos_beta + sin_z * self.sin_beta * cos_az_diff).clamp(-1.0, 1.0);
-        let cos_aoi_pos = cos_aoi.max(0.0);
-        let poa_direct = if cos_z > 0.0 {
-            dni_w_m2 * cos_aoi_pos
-        } else {
-            0.0
-        };
-        let ai = (dni_w_m2 / g_on).clamp(0.0, 1.0);
-        let rb = if cos_z > 0.0 {
-            cos_aoi_pos / cos_z.max(self.cos_z_cap)
-        } else {
-            0.0
-        };
-        let poa_sky = dhi_w_m2 * (ai * rb + (1.0 - ai) * self.half_one_plus_cos_beta);
-        let poa_ground = ghi_w_m2 * self.ground_albedo_factor;
-
-        let poa_eff = if self.apply_iam {
-            let iam = incidence_angle_modifier_physical(cos_aoi.acos())?;
-            poa_direct * iam + poa_sky + poa_ground
-        } else {
-            poa_direct + (poa_sky + poa_ground)
         };
 
         if poa_eff <= 0.0 {
@@ -1260,6 +1391,289 @@ impl PreparedSolarSite {
             out_clip_mw[t] = clip_kw * 1e-3;
         }
         Ok(())
+    }
+
+    /// Evaluates a contiguous hourly slice into `out_ac_mw` and returns total inverter
+    /// clipping loss in MWh without allocating an intermediate per-hour clipping buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_slice_mw_and_total_clip(
+        &self,
+        day_of_year: &[u16],
+        hour_utc: &[f64],
+        ghi_w_m2: &[f64],
+        temp_air_c: &[f64],
+        wind_speed_m_s: &[f64],
+        out_ac_mw: &mut [f64],
+    ) -> Result<f64> {
+        let n = out_ac_mw.len();
+        let checks: [(&'static str, usize); 5] = [
+            ("day_of_year", day_of_year.len()),
+            ("hour_utc", hour_utc.len()),
+            ("ghi_w_m2", ghi_w_m2.len()),
+            ("temp_air_c", temp_air_c.len()),
+            ("wind_speed_m_s", wind_speed_m_s.len()),
+        ];
+        for (context, actual) in checks {
+            if actual != n {
+                return Err(WindsolarError::DimensionMismatch {
+                    expected: n,
+                    actual,
+                    context,
+                });
+            }
+        }
+        let mut clip_sum = KahanSum::new();
+        for t in 0..n {
+            let (ac_kw, clip_kw) = self.eval_hour_ac_clip_kw(
+                day_of_year[t],
+                hour_utc[t],
+                ghi_w_m2[t],
+                temp_air_c[t],
+                wind_speed_m_s[t],
+            )?;
+            out_ac_mw[t] = ac_kw * 1e-3;
+            if clip_kw > 0.0 {
+                clip_sum.add(clip_kw * 1e-3);
+            }
+        }
+        Ok(clip_sum.total())
+    }
+
+    /// Evaluates a contiguous hourly slice into `out_ac_mw` using a precomputed
+    /// [`SolarEphemerisTable`], avoiding all per-hour astronomical `sin_cos` and angle-wrap
+    /// calls while preserving strict IEEE-754 parity. Returns total clipping loss in MWh.
+    pub fn eval_slice_mw_and_total_clip_with_ephemeris(
+        &self,
+        ephem: &SolarEphemerisTable,
+        ghi_w_m2: &[f64],
+        temp_air_c: &[f64],
+        wind_speed_m_s: &[f64],
+        out_ac_mw: &mut [f64],
+    ) -> Result<f64> {
+        let n = out_ac_mw.len();
+        let checks: [(&'static str, usize); 4] = [
+            ("ephemeris", ephem.g_on.len()),
+            ("ghi_w_m2", ghi_w_m2.len()),
+            ("temp_air_c", temp_air_c.len()),
+            ("wind_speed_m_s", wind_speed_m_s.len()),
+        ];
+        for (context, actual) in checks {
+            if actual != n {
+                return Err(WindsolarError::DimensionMismatch {
+                    expected: n,
+                    actual,
+                    context,
+                });
+            }
+        }
+        let mut clip_sum = KahanSum::new();
+        for t in 0..n {
+            let ghi = ghi_w_m2[t];
+            let temp = temp_air_c[t];
+            let ws = wind_speed_m_s[t];
+            if !ghi.is_finite() {
+                return Err(WindsolarError::NonFiniteValue {
+                    field: "ghi_w_m2",
+                    index: Some(t),
+                });
+            }
+            if !temp.is_finite() {
+                return Err(WindsolarError::NonFiniteValue {
+                    field: "temp_air_c",
+                    index: Some(t),
+                });
+            }
+            if !ws.is_finite() {
+                return Err(WindsolarError::NonFiniteValue {
+                    field: "wind_speed_m_s",
+                    index: Some(t),
+                });
+            }
+            if ghi < 0.0 {
+                return Err(WindsolarError::InvalidInput {
+                    field: "ghi_w_m2",
+                    reason: format!("expected non-negative value, got {ghi}"),
+                });
+            }
+            if ws < 0.0 {
+                return Err(WindsolarError::InvalidInput {
+                    field: "wind_speed_m_s",
+                    reason: format!("expected non-negative value, got {ws}"),
+                });
+            }
+            if self.refraction == RefractionModel::Bennett && (273.15 + temp) <= 0.0 {
+                return Err(WindsolarError::OutOfRange {
+                    field: "ambient_temp_c",
+                    value: temp,
+                    min: -273.14,
+                    max: 100.0,
+                });
+            }
+
+            if ghi == 0.0 {
+                out_ac_mw[t] = 0.0;
+                continue;
+            }
+
+            let g_on = ephem.g_on[t];
+            let sin_dec = ephem.sin_dec[t];
+            let cos_dec = ephem.cos_dec[t];
+            let so0 = ephem.sin_omega0[t];
+            let co0 = ephem.cos_omega0[t];
+            // Exact angle-addition rotation from prime meridian to site longitude.
+            let sin_omega = so0 * self.cos_lon + co0 * self.sin_lon;
+            let cos_omega = co0 * self.cos_lon - so0 * self.sin_lon;
+
+            let cos_zenith =
+                (self.sin_phi * sin_dec + self.cos_phi * cos_dec * cos_omega).clamp(-1.0, 1.0);
+
+            let (sin_z, cos_z, apparent_zenith_rad_opt) = match self.refraction {
+                RefractionModel::None => {
+                    if cos_zenith <= 0.0 {
+                        (0.0, cos_zenith, None)
+                    } else {
+                        (
+                            (1.0 - cos_zenith * cos_zenith).max(0.0).sqrt(),
+                            cos_zenith,
+                            None,
+                        )
+                    }
+                }
+                RefractionModel::Bennett => {
+                    let zenith_rad = cos_zenith.acos();
+                    let elevation_deg = (FRAC_PI_2 - zenith_rad).to_degrees();
+                    let app_z = if elevation_deg > -0.575 {
+                        let arg_deg = elevation_deg + 10.3 / (elevation_deg + 5.11);
+                        let r_arcmin = ((1.02 / arg_deg.to_radians().tan())
+                            * (self.bennett_press_factor / (273.15 + temp)))
+                            .max(0.0);
+                        let delta_rad = (r_arcmin / 60.0).to_radians();
+                        (zenith_rad - delta_rad).max(0.0)
+                    } else {
+                        zenith_rad
+                    };
+                    let (sz, cz) = app_z.sin_cos();
+                    (sz, cz, Some(app_z))
+                }
+            };
+
+            let poa_ground = ghi * self.ground_albedo_factor;
+            let poa_eff = if cos_z <= 0.0 {
+                poa_ground
+            } else {
+                let (dni_w_m2, dhi_w_m2) = match self.decomp_model {
+                    DecompositionModel::Erbs => {
+                        let mu = cos_z.max(DEFAULT_MIN_COS_ZENITH);
+                        let kt = (ghi / (g_on * mu)).clamp(0.0, 1.0);
+                        let kd_model = if kt <= 0.22 {
+                            1.0 - 0.09 * kt
+                        } else if kt <= 0.80 {
+                            0.9511 + kt * (-0.1604 + kt * (4.388 + kt * (-16.638 + 12.336 * kt)))
+                        } else {
+                            0.165
+                        };
+                        let dhi_init = kd_model * ghi;
+                        let dni_raw = (ghi - dhi_init) / mu;
+                        if dni_raw > g_on {
+                            (g_on, (ghi - g_on * cos_z).max(0.0))
+                        } else {
+                            (dni_raw, dhi_init)
+                        }
+                    }
+                    DecompositionModel::Disc => {
+                        let app_z = apparent_zenith_rad_opt.unwrap_or_else(|| cos_z.acos());
+                        let apparent_zenith_deg = app_z.to_degrees();
+                        if apparent_zenith_deg >= 90.0 {
+                            (0.0, 0.0)
+                        } else {
+                            let am_r = air_mass_kasten_young(apparent_zenith_deg)?;
+                            let am_abs = am_r * self.pressure_over_std;
+                            let mu = cos_z.max(DEFAULT_MIN_COS_ZENITH);
+                            let kt = (ghi / (g_on * mu)).clamp(0.0, 1.0);
+                            let am_poly = am_abs.min(12.0);
+                            let k_nc = 0.866
+                                + am_poly
+                                    * (-0.122
+                                        + am_poly
+                                            * (0.0121
+                                                + am_poly * (-0.000_653 + 0.000_014_4 * am_poly)));
+                            let (a, b, c) = if kt <= 0.60 {
+                                (
+                                    0.512 + kt * (-1.56 + kt * (2.286 - 2.222 * kt)),
+                                    0.370 + 0.962 * kt,
+                                    -0.280 + kt * (0.932 - 2.048 * kt),
+                                )
+                            } else {
+                                (
+                                    -5.743 + kt * (21.77 + kt * (-27.49 + 11.56 * kt)),
+                                    41.40 + kt * (-118.5 + kt * (66.05 + 31.90 * kt)),
+                                    -47.01 + kt * (184.2 + kt * (-222.0 + 73.81 * kt)),
+                                )
+                            };
+                            let kn = (k_nc - (a + b * (c * am_abs).exp())).max(0.0);
+                            let dni = (g_on * kn).min(ghi / mu);
+                            let dhi = (ghi - dni * cos_z).max(0.0);
+                            (dni, dhi)
+                        }
+                    }
+                };
+
+                let y_s = -cos_dec * sin_omega;
+                let x_s = self.cos_phi * sin_dec - self.sin_phi * cos_dec * cos_omega;
+                let r2 = x_s * x_s + y_s * y_s;
+                let cos_az_diff = if r2 < 1e-30 {
+                    -self.cos_gamma_p
+                } else {
+                    (x_s * self.cos_gamma_p + y_s * self.sin_gamma_p) / r2.sqrt()
+                };
+
+                let cos_aoi =
+                    (cos_z * self.cos_beta + sin_z * self.sin_beta * cos_az_diff).clamp(-1.0, 1.0);
+                let cos_aoi_pos = cos_aoi.max(0.0);
+                let poa_direct = dni_w_m2 * cos_aoi_pos;
+                let ai = (dni_w_m2 / g_on).clamp(0.0, 1.0);
+                let rb = cos_aoi_pos / cos_z.max(self.cos_z_cap);
+                let poa_sky = dhi_w_m2 * (ai * rb + (1.0 - ai) * self.half_one_plus_cos_beta);
+
+                if self.apply_iam {
+                    let iam = incidence_angle_modifier_physical(cos_aoi.acos())?;
+                    poa_direct * iam + poa_sky + poa_ground
+                } else {
+                    poa_direct + (poa_sky + poa_ground)
+                }
+            };
+
+            if poa_eff <= 0.0 {
+                out_ac_mw[t] = 0.0;
+                continue;
+            }
+
+            let module_temp_c = poa_eff * (self.thermal_a + self.thermal_b * ws).exp() + temp;
+            let cell_temp_c = module_temp_c + (poa_eff / PVWATTS_G_REF_W_M2) * self.thermal_delta_t;
+            check_finite("cell_temp_c", cell_temp_c)?;
+
+            let p_dc_kw = ((poa_eff / PVWATTS_G_REF_W_M2)
+                * self.dc_capacity_kw
+                * (1.0 + self.temp_coeff_pdc * (cell_temp_c - PVWATTS_T_REF_C)))
+                .max(0.0);
+            let p_dc_net = p_dc_kw * self.loss_mult;
+            let zeta = p_dc_net / self.p_dc0_inv;
+
+            if zeta <= 0.0 {
+                out_ac_mw[t] = 0.0;
+            } else if zeta < 1.0 {
+                let eta = self.inv_eff_scale * (-0.0162 * zeta - 0.0059 / zeta + 0.9858);
+                out_ac_mw[t] = if eta <= 0.0 {
+                    0.0
+                } else {
+                    eta * p_dc_net * 1e-3
+                };
+            } else {
+                out_ac_mw[t] = self.p_ac0 * 1e-3;
+                clip_sum.add(self.p_ac0 * (zeta - 1.0) * 1e-3);
+            }
+        }
+        Ok(clip_sum.total())
     }
 }
 

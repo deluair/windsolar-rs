@@ -354,107 +354,151 @@ pub struct WakeResult {
 
 /// Evaluates stabilized concentrated score $h(\theta) = g(e^\theta)$, its exact
 /// derivative $h'(\theta) = e^\theta g'(e^\theta)$, weight total $W$, shifted mean
-/// $\mu_s$, and centered weighted variance $\sigma_w^2$ using a preallocated workspace
-/// buffer `u_buf` (zero inner-loop allocations, single `exp` pass, 4x-unrolled
-/// SIMD-friendly reductions).
+/// $\mu_s$, and centered weighted variance $\sigma_w^2$ using a 256-element
+/// L1d-resident stack tile and Chan's exact weighted parallel variance merge
+/// (zero heap allocations, single `exp` pass, 4x-unrolled FMA-friendly reductions).
 ///
 /// `shifted_x[i] = ln(v_i) - max_x <= 0`, `mean_shifted_x = mean(shifted_x)`.
 /// Returns `(h, h_prime, w_tot, mu_s, sigma_w_sq)`.
 fn weibull_log_score_and_deriv(
     shifted_x: &[f64],
-    u_buf: &mut [f64],
     mean_shifted_x: f64,
     theta: f64,
 ) -> (f64, f64, f64, f64, f64) {
+    const TILE: usize = 256;
     let k = theta.exp();
     let inv_k = (-theta).exp();
 
-    let n = shifted_x.len();
-    let mut u0 = 0.0_f64;
-    let mut u1 = 0.0_f64;
-    let mut u2 = 0.0_f64;
-    let mut u3 = 0.0_f64;
-    let mut us0 = 0.0_f64;
-    let mut us1 = 0.0_f64;
-    let mut us2 = 0.0_f64;
-    let mut us3 = 0.0_f64;
+    let mut e_blk = [0.0_f64; TILE];
+    let mut w_tot = 0.0_f64;
+    let mut mu_s = 0.0_f64;
+    let mut m2_tot = 0.0_f64;
 
-    let mut idx = 0;
-    while idx + 4 <= n {
-        let s0 = shifted_x[idx];
-        let s1 = shifted_x[idx + 1];
-        let s2 = shifted_x[idx + 2];
-        let s3 = shifted_x[idx + 3];
-        let e0 = (k * s0).exp();
-        let e1 = (k * s1).exp();
-        let e2 = (k * s2).exp();
-        let e3 = (k * s3).exp();
-        u_buf[idx] = e0;
-        u_buf[idx + 1] = e1;
-        u_buf[idx + 2] = e2;
-        u_buf[idx + 3] = e3;
-        u0 += e0;
-        u1 += e1;
-        u2 += e2;
-        u3 += e3;
-        us0 += e0 * s0;
-        us1 += e1 * s1;
-        us2 += e2 * s2;
-        us3 += e3 * s3;
-        idx += 4;
+    for chunk in shifted_x.chunks(TILE) {
+        let m = chunk.len();
+        let (sx_chunks, sx_rem) = chunk.as_chunks::<4>();
+        let (e_chunks, e_rem) = e_blk[..m].as_chunks_mut::<4>();
+
+        let mut u0 = 0.0_f64;
+        let mut u1 = 0.0_f64;
+        let mut u2 = 0.0_f64;
+        let mut u3 = 0.0_f64;
+        let mut us0 = 0.0_f64;
+        let mut us1 = 0.0_f64;
+        let mut us2 = 0.0_f64;
+        let mut us3 = 0.0_f64;
+
+        for (sc, ec) in sx_chunks.iter().zip(e_chunks.iter_mut()) {
+            let s0 = sc[0];
+            let s1 = sc[1];
+            let s2 = sc[2];
+            let s3 = sc[3];
+            let e0 = (k * s0).exp();
+            let e1 = (k * s1).exp();
+            let e2 = (k * s2).exp();
+            let e3 = (k * s3).exp();
+            ec[0] = e0;
+            ec[1] = e1;
+            ec[2] = e2;
+            ec[3] = e3;
+            u0 += e0;
+            u1 += e1;
+            u2 += e2;
+            u3 += e3;
+            us0 += e0 * s0;
+            us1 += e1 * s1;
+            us2 += e2 * s2;
+            us3 += e3 * s3;
+        }
+        let mut u_tail = 0.0_f64;
+        let mut us_tail = 0.0_f64;
+        for (&s, dst) in sx_rem.iter().zip(e_rem.iter_mut()) {
+            let e = (k * s).exp();
+            *dst = e;
+            u_tail += e;
+            us_tail += e * s;
+        }
+
+        let w_b = ((u0 + u1) + (u2 + u3)) + u_tail;
+        if w_b == 0.0 {
+            continue;
+        }
+        let sum_us_b = ((us0 + us1) + (us2 + us3)) + us_tail;
+        let mu_b = sum_us_b / w_b;
+
+        // Pass 2 over the 2 KiB L1d stack tile (zero exp() calls, 4x unrolled)
+        let (e_chunks_r, e_rem_r) = e_blk[..m].as_chunks::<4>();
+        let mut v0 = 0.0_f64;
+        let mut v1 = 0.0_f64;
+        let mut v2 = 0.0_f64;
+        let mut v3 = 0.0_f64;
+        for (sc, ec) in sx_chunks.iter().zip(e_chunks_r.iter()) {
+            let d0 = sc[0] - mu_b;
+            let d1 = sc[1] - mu_b;
+            let d2 = sc[2] - mu_b;
+            let d3 = sc[3] - mu_b;
+            v0 += ec[0] * d0 * d0;
+            v1 += ec[1] * d1 * d1;
+            v2 += ec[2] * d2 * d2;
+            v3 += ec[3] * d3 * d3;
+        }
+        let mut v_tail = 0.0_f64;
+        for (&s, &e) in sx_rem.iter().zip(e_rem_r.iter()) {
+            let d = s - mu_b;
+            v_tail += e * d * d;
+        }
+        let m2_b = ((v0 + v1) + (v2 + v3)) + v_tail;
+
+        // Exact Chan weighted parallel variance merge (cancellation-free, 0 <= w_tot <= n).
+        if w_tot == 0.0 {
+            w_tot = w_b;
+            mu_s = mu_b;
+            m2_tot = m2_b;
+        } else {
+            let w_new = w_tot + w_b;
+            let delta = mu_b - mu_s;
+            mu_s += delta * (w_b / w_new);
+            m2_tot += m2_b + delta * delta * (w_tot * w_b / w_new);
+            w_tot = w_new;
+        }
     }
-    let mut u_tail = 0.0_f64;
-    let mut us_tail = 0.0_f64;
-    while idx < n {
-        let s = shifted_x[idx];
-        let e = (k * s).exp();
-        u_buf[idx] = e;
-        u_tail += e;
-        us_tail += e * s;
-        idx += 1;
-    }
 
-    let w_tot = ((u0 + u1) + (u2 + u3)) + u_tail;
-    let sum_us = ((us0 + us1) + (us2 + us3)) + us_tail;
-    let mu_s = sum_us / w_tot;
-
-    // Pass 2: exact centered weighted variance reading cached u_buf (zero exp() calls, 4x unrolled)
-    let mut v0 = 0.0_f64;
-    let mut v1 = 0.0_f64;
-    let mut v2 = 0.0_f64;
-    let mut v3 = 0.0_f64;
-    idx = 0;
-    while idx + 4 <= n {
-        let d0 = shifted_x[idx] - mu_s;
-        let d1 = shifted_x[idx + 1] - mu_s;
-        let d2 = shifted_x[idx + 2] - mu_s;
-        let d3 = shifted_x[idx + 3] - mu_s;
-        v0 += u_buf[idx] * d0 * d0;
-        v1 += u_buf[idx + 1] * d1 * d1;
-        v2 += u_buf[idx + 2] * d2 * d2;
-        v3 += u_buf[idx + 3] * d3 * d3;
-        idx += 4;
-    }
-    let mut v_tail = 0.0_f64;
-    while idx < n {
-        let d = shifted_x[idx] - mu_s;
-        v_tail += u_buf[idx] * d * d;
-        idx += 1;
-    }
-
-    let sum_var = ((v0 + v1) + (v2 + v3)) + v_tail;
-    let sigma_w_sq = (sum_var / w_tot).max(0.0);
-
+    let sigma_w_sq = (m2_tot / w_tot).max(0.0);
     let h = inv_k + mean_shifted_x - mu_s;
     let h_prime = -inv_k - k * sigma_w_sq;
     (h, h_prime, w_tot, mu_s, sigma_w_sq)
 }
 
-/// Estimates 2-parameter Weibull $(k, c)$ via safeguarded log-space Newton-Raphson MLE.
-pub fn fit_weibull_mle(
+/// Reusable pre-allocated scratch workspace for zero-allocation 2-parameter
+/// Weibull MLE estimation across repeated site or Monte Carlo fits.
+#[derive(Debug, Clone, Default)]
+pub struct WeibullScratch {
+    shifted_x: Vec<f64>,
+}
+
+impl WeibullScratch {
+    /// Creates an empty Weibull MLE scratch workspace.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pre-allocates scratch buffers sized for `n` wind speed observations.
+    #[must_use]
+    pub fn with_capacity(n: usize) -> Self {
+        Self {
+            shifted_x: Vec::with_capacity(n),
+        }
+    }
+}
+
+/// Estimates 2-parameter Weibull $(k, c)$ via safeguarded log-space Newton-Raphson MLE
+/// reusing pre-allocated `scratch` buffers (zero inner-loop or repeated-fit heap allocations).
+pub fn fit_weibull_mle_with_scratch(
     speeds_m_s: &[f64],
     calm_handling: CalmHandling,
     config: &NewtonConfig,
+    scratch: &mut WeibullScratch,
 ) -> Result<WeibullFit> {
     if speeds_m_s.is_empty() {
         return Err(WindsolarError::EmptySeries {
@@ -478,20 +522,30 @@ pub fn fit_weibull_mle(
         }
     };
 
-    let mut log_v = Vec::with_capacity(speeds_m_s.len());
+    scratch.shifted_x.clear();
+    if scratch.shifted_x.capacity() < speeds_m_s.len() {
+        scratch
+            .shifted_x
+            .reserve(speeds_m_s.len() - scratch.shifted_x.len());
+    }
     let mut n_censored_calm = 0_usize;
+    let mut sum_x = KahanSum::new();
+    let mut wf = WelfordAccumulator::new();
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
 
-    for (idx, &v) in speeds_m_s.iter().enumerate() {
-        if v < 0.0 {
-            return Err(WindsolarError::OutOfRange {
-                field: "speeds_m_s",
-                value: v,
-                min: 0.0,
-                max: f64::INFINITY,
-            });
-        }
-        match calm_handling {
-            CalmHandling::RejectNonPositive => {
+    // Fused validation + log transform + moment/min/max accumulation in a single pass.
+    match calm_handling {
+        CalmHandling::RejectNonPositive => {
+            for (idx, &v) in speeds_m_s.iter().enumerate() {
+                if v < 0.0 {
+                    return Err(WindsolarError::OutOfRange {
+                        field: "speeds_m_s",
+                        value: v,
+                        min: 0.0,
+                        max: f64::INFINITY,
+                    });
+                }
                 if v <= 0.0 {
                     return Err(WindsolarError::InvalidInput {
                         field: "speeds_m_s",
@@ -500,19 +554,47 @@ pub fn fit_weibull_mle(
                         ),
                     });
                 }
-                log_v.push(v.ln());
+                let x = v.ln();
+                scratch.shifted_x.push(x);
+                sum_x.add(x);
+                wf.push(x);
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
             }
-            CalmHandling::CensoredCalmFraction { .. } => {
+        }
+        CalmHandling::CensoredCalmFraction { .. } => {
+            for &v in speeds_m_s {
+                if v < 0.0 {
+                    return Err(WindsolarError::OutOfRange {
+                        field: "speeds_m_s",
+                        value: v,
+                        min: 0.0,
+                        max: f64::INFINITY,
+                    });
+                }
                 if v <= threshold {
                     n_censored_calm += 1;
                 } else {
-                    log_v.push(v.ln());
+                    let x = v.ln();
+                    scratch.shifted_x.push(x);
+                    sum_x.add(x);
+                    wf.push(x);
+                    if x < min_x {
+                        min_x = x;
+                    }
+                    if x > max_x {
+                        max_x = x;
+                    }
                 }
             }
         }
     }
 
-    let n_valid = log_v.len();
+    let n_valid = scratch.shifted_x.len();
     if n_valid < 2 {
         return Err(WindsolarError::EmptySeries {
             context: "wind::fit_weibull_mle (need >= 2 positive speeds)",
@@ -521,20 +603,6 @@ pub fn fit_weibull_mle(
     let n_f = n_valid as f64;
     let calm_fraction = (n_censored_calm as f64) / (speeds_m_s.len() as f64);
 
-    let mut sum_x = KahanSum::new();
-    let mut wf = WelfordAccumulator::new();
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    for &x in &log_v {
-        sum_x.add(x);
-        wf.push(x);
-        if x < min_x {
-            min_x = x;
-        }
-        if x > max_x {
-            max_x = x;
-        }
-    }
     let sum_x_tot = sum_x.total();
     let mean_x = sum_x_tot / n_f;
     let mean_shifted_x = mean_x - max_x;
@@ -546,107 +614,71 @@ pub fn fit_weibull_mle(
         });
     }
 
-    // Shift log_v in-place to shifted_x[i] = log_v[i] - max_x <= 0 and allocate workspace u_buf once.
-    for x in &mut log_v {
+    // Shift log(v) in-place to shifted_x[i] = log(v_i) - max_x <= 0.
+    for x in &mut scratch.shifted_x {
         *x -= max_x;
     }
-    let shifted_x = log_v;
-    let mut u_buf = vec![0.0_f64; n_valid];
+    let shifted_x = &scratch.shifted_x[..n_valid];
 
-    // Menon (1963) moment initialization: k0 = pi / (sqrt(6) * s_x), clamped to overflow-safe log-space
+    // Menon (1963) moment initialization: k0 = pi / (sqrt(6) * s_x), clamped to overflow-safe log-space.
     const THETA_MIN: f64 = -700.0;
     const THETA_MAX: f64 = 700.0;
     let k0 = PI / (6.0_f64.sqrt() * var_x.sqrt());
     let mut theta = k0.ln().clamp(THETA_MIN, THETA_MAX);
 
-    // Evaluate once at initial point. Skip bracketing if already converged.
     let (mut h, mut h_prime, mut w_tot, mut mu_s, mut sigma_w_sq) =
-        weibull_log_score_and_deriv(&shifted_x, &mut u_buf, mean_shifted_x, theta);
+        weibull_log_score_and_deriv(shifted_x, mean_shifted_x, theta);
     let mut iterations = 0_usize;
     let mut final_res = h.abs();
     let mut converged = final_res <= config.tol_grad;
 
+    // Lazy dynamic bracketing: since h(theta) is strictly decreasing everywhere (h'(theta) < 0),
+    // Newton steps from Menon's k0 converge directly without paying an upfront +/-1.0 bracket pass.
     if !converged {
-        let mut theta_lo = theta;
-        let mut theta_hi = theta;
-        let mut bracketed = false;
-        if h > 0.0 {
-            for _ in 0..700 {
-                let next_hi = (theta_hi + 1.0).min(THETA_MAX);
-                if next_hi <= theta_hi {
-                    break;
-                }
-                theta_hi = next_hi;
-                let (hh, _, _, _, _) =
-                    weibull_log_score_and_deriv(&shifted_x, &mut u_buf, mean_shifted_x, theta_hi);
-                if hh < 0.0 {
-                    bracketed = true;
-                    break;
-                }
-                theta_lo = theta_hi;
-            }
-        } else if h < 0.0 {
-            for _ in 0..700 {
-                let next_lo = (theta_lo - 1.0).max(THETA_MIN);
-                if next_lo >= theta_lo {
-                    break;
-                }
-                theta_lo = next_lo;
-                let (hl, _, _, _, _) =
-                    weibull_log_score_and_deriv(&shifted_x, &mut u_buf, mean_shifted_x, theta_lo);
-                if hl > 0.0 {
-                    bracketed = true;
-                    break;
-                }
-                theta_hi = theta_lo;
-            }
-        }
-        if !bracketed {
-            return Err(WindsolarError::ConvergenceFailed {
-                algorithm: "wind::fit_weibull_mle (bracketing)",
-                iterations: 0,
-                residual: final_res,
-            });
-        }
-
-        // If bracketing moved the closer endpoint past initial `theta`, evaluate at the tighter point
-        if theta < theta_lo || theta > theta_hi {
-            theta = 0.5 * (theta_lo + theta_hi);
-            let (h0, hp0, w0, ms0, sw0) =
-                weibull_log_score_and_deriv(&shifted_x, &mut u_buf, mean_shifted_x, theta);
-            h = h0;
-            h_prime = hp0;
-            w_tot = w0;
-            mu_s = ms0;
-            sigma_w_sq = sw0;
-            final_res = h.abs();
-        }
+        let mut theta_lo: Option<f64> = None;
+        let mut theta_hi: Option<f64> = None;
 
         for iter in 1..=config.max_iter {
             iterations = iter;
             if h > 0.0 {
-                theta_lo = theta_lo.max(theta);
+                theta_lo = Some(theta_lo.map_or(theta, |lo| lo.max(theta)));
             } else {
-                theta_hi = theta_hi.min(theta);
+                theta_hi = Some(theta_hi.map_or(theta, |hi| hi.min(theta)));
             }
-            let cand = if h_prime.is_finite() && h_prime < 0.0 {
+
+            let newton_cand = if h_prime.is_finite() && h_prime < 0.0 {
                 theta - h / h_prime
             } else {
-                0.5 * (theta_lo + theta_hi)
+                f64::NAN
             };
-            let next_theta = if cand.is_finite() && cand > theta_lo && cand < theta_hi {
-                cand
-            } else {
-                0.5 * (theta_lo + theta_hi)
+
+            let next_theta = match (theta_lo, theta_hi) {
+                (Some(lo), Some(hi)) => {
+                    if newton_cand.is_finite() && newton_cand > lo && newton_cand < hi {
+                        newton_cand
+                    } else {
+                        0.5 * (lo + hi)
+                    }
+                }
+                _ => {
+                    let cand = if newton_cand.is_finite() {
+                        (theta + (newton_cand - theta).clamp(-4.0, 4.0)).clamp(THETA_MIN, THETA_MAX)
+                    } else {
+                        (theta + if h > 0.0 { 1.0 } else { -1.0 }).clamp(THETA_MIN, THETA_MAX)
+                    };
+                    if cand == theta {
+                        break;
+                    }
+                    cand
+                }
             };
 
             let k_prev = theta.exp();
             let k_next = next_theta.exp();
             theta = next_theta;
 
-            // Single score+derivative evaluation per Newton iteration
             let (h_new, hp_new, w_new, ms_new, sw_new) =
-                weibull_log_score_and_deriv(&shifted_x, &mut u_buf, mean_shifted_x, theta);
+                weibull_log_score_and_deriv(shifted_x, mean_shifted_x, theta);
             h = h_new;
             h_prime = hp_new;
             w_tot = w_new;
@@ -655,7 +687,10 @@ pub fn fit_weibull_mle(
             final_res = h.abs();
 
             let step_ok = (k_next - k_prev).abs() <= config.tol_step * (1.0 + k_prev);
-            let bracket_ok = (theta_hi - theta_lo).abs() <= config.tol_step;
+            let bracket_ok = match (theta_lo, theta_hi) {
+                (Some(lo), Some(hi)) => (hi - lo).abs() <= config.tol_step,
+                _ => false,
+            };
             if (final_res <= config.tol_grad && step_ok)
                 || final_res <= 1e-15
                 || (final_res <= config.tol_grad && bracket_ok)
@@ -690,14 +725,6 @@ pub fn fit_weibull_mle(
     let aic = 4.0 - 2.0 * log_likelihood;
     let bic = 2.0 * n_f.ln() - 2.0 * log_likelihood;
 
-    // Exact, scale-invariant, cancellation-free inverse of the 2x2 observed Fisher
-    // information matrix I(k, c) = -nabla^2 ell(k, c):
-    //   D_0 = 1/k^2 + sigma_w^2(k) > 0,  delta_bar_w = mu_s + max_x - ln_c
-    //   SE(k) = 1 / sqrt(n * D_0)
-    //   SE(c) = (c / (k * sqrt(n))) * sqrt(1 + delta_bar_w^2 / D_0)
-    //   Cov(k, c) = (c * delta_bar_w) / (n * k * D_0)
-    // Algebraically identical to I(k, c)^{-1}, avoiding E[X^2] - E[X]^2 cancellation
-    // and eliminating c^2 overflow/underflow for extreme wind-speed scales.
     let inv_k = (-theta).exp();
     let d0 = inv_k * inv_k + sigma_w_sq;
     if d0 <= 0.0 || !d0.is_finite() {
@@ -716,7 +743,6 @@ pub fn fit_weibull_mle(
         });
     }
 
-    // Ross (1996) small-sample bias correction
     let bias_corrected_k = if n_valid >= 3 {
         shape_k * (n_f - 2.0) / (n_f - 0.68)
     } else {
@@ -758,6 +784,16 @@ pub fn fit_weibull_mle(
         iterations,
         score_residual: final_res,
     })
+}
+
+/// Estimates 2-parameter Weibull $(k, c)$ via safeguarded log-space Newton-Raphson MLE.
+pub fn fit_weibull_mle(
+    speeds_m_s: &[f64],
+    calm_handling: CalmHandling,
+    config: &NewtonConfig,
+) -> Result<WeibullFit> {
+    let mut scratch = WeibullScratch::with_capacity(speeds_m_s.len());
+    fit_weibull_mle_with_scratch(speeds_m_s, calm_handling, config, &mut scratch)
 }
 
 /// Evaluates the 2-parameter Weibull probability density function $f(v; k, c)$.
@@ -979,25 +1015,22 @@ impl PreparedWindFarm {
         self.x_m.len()
     }
 
-    /// Evaluates `(gross_power_kw, net_power_kw)` for one hour reusing `ws` with zero heap allocations.
+    /// Unchecked core single-hour wake kernel operating on pre-validated inputs and
+    /// a pre-sized `ws` with zero heap allocations and fast-path bypass for unwaked turbines.
     #[inline]
-    pub fn eval_hour_gross_net_kw(
+    fn eval_hour_gross_net_kw_unchecked(
         &self,
         free_stream_speed_m_s: f64,
         wind_dir_deg: f64,
         air_density_kg_m3: f64,
         ws: &mut WakeWorkspace,
-    ) -> Result<(f64, f64)> {
-        check_non_negative("free_stream_speed_m_s", free_stream_speed_m_s)?;
-        check_finite("wind_dir_deg", wind_dir_deg)?;
-        check_positive("air_density_kg_m3", air_density_kg_m3)?;
-
+    ) -> (f64, f64) {
         let nt = self.x_m.len();
         let density_scale = (air_density_kg_m3 * self.inv_ref_rho).cbrt();
 
         // Exact sub-cut-in fast exit: wakes can only reduce inflow speed further, so all turbines yield 0 kW.
         if free_stream_speed_m_s * density_scale < self.power_curve.spec.cut_in_m_s {
-            return Ok((0.0, 0.0));
+            return (0.0, 0.0);
         }
 
         let single_gross_kw = self
@@ -1005,10 +1038,8 @@ impl PreparedWindFarm {
             .eval_kw_with_density_scale(free_stream_speed_m_s, density_scale);
         let gross_power_kw = (nt as f64) * single_gross_kw;
         if nt == 1 {
-            return Ok((gross_power_kw, gross_power_kw));
+            return (gross_power_kw, gross_power_kw);
         }
-
-        ws.ensure_len(nt);
 
         let (sin_w, cos_w) = wind_dir_deg.to_radians().sin_cos();
         let u_down_x = -sin_w;
@@ -1023,92 +1054,251 @@ impl PreparedWindFarm {
             ws.cross_proj[i] = xi * u_cross_x + yi * u_cross_y;
         }
 
-        // Topological upwind-to-downwind sort (insertion sort fast path for typical farm sizes;
-        // matches exact tie-breaking by turbine index).
-        if nt <= 64 {
-            for k in 1..nt {
-                let key = ws.topo_order[k];
-                let key_d = ws.down_proj[key];
-                let mut m = k;
-                while m > 0 {
-                    let prev = ws.topo_order[m - 1];
-                    let prev_d = ws.down_proj[prev];
-                    if prev_d > key_d || (prev_d == key_d && prev > key) {
-                        ws.topo_order[m] = prev;
-                        m -= 1;
-                    } else {
-                        break;
-                    }
-                }
-                ws.topo_order[m] = key;
-            }
-        } else {
-            let down = &ws.down_proj;
-            ws.topo_order.sort_by(|&a, &b| {
-                down[a]
-                    .partial_cmp(&down[b])
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.cmp(&b))
-            });
-        }
-
         let r0 = self.r0;
         let kw = self.kw;
         let inv_area = self.inv_rotor_area;
 
-        for pos_j in 0..nt {
-            let j = ws.topo_order[pos_j];
-            let dj = ws.down_proj[j];
-            let cj = ws.cross_proj[j];
-            let mut acc = 0.0_f64;
+        if let Some(const_bd) = self.constant_base_deficit {
+            // Fast path for constant-thrust turbines: base deficit is independent of upstream
+            // wake velocity, so topological sorting and topo_order indirection are unnecessary.
+            if const_bd == 0.0 {
+                return (gross_power_kw, gross_power_kw);
+            }
+            let down = &ws.down_proj[..nt];
+            let cross = &ws.cross_proj[..nt];
+            let powers = &mut ws.turbine_powers[..nt];
+            for j in 0..nt {
+                let dj = down[j];
+                let cj = cross[j];
+                let mut acc = 0.0_f64;
 
-            for pos_i in 0..pos_j {
-                let i = ws.topo_order[pos_i];
-                let x_ij = dj - ws.down_proj[i];
-                if x_ij <= 0.0 {
-                    continue;
+                for i in 0..nt {
+                    let x_ij = dj - down[i];
+                    if x_ij <= 0.0 {
+                        continue;
+                    }
+                    let r_wake = r0 + kw * x_ij;
+                    let d_ij = (cj - cross[i]).abs();
+                    if d_ij >= r0 + r_wake {
+                        continue;
+                    }
+                    let phi = circle_overlap_fraction_unchecked(r0, r_wake, d_ij, inv_area);
+                    if phi <= 0.0 {
+                        continue;
+                    }
+                    let ratio = r0 / r_wake;
+                    let dv = const_bd * ratio * ratio * phi;
+                    match self.superposition {
+                        WakeSuperposition::QuadraticSum => acc += dv * dv,
+                        WakeSuperposition::LinearSum => acc += dv,
+                    }
                 }
-                let base_def = ws.turbine_base_deficit[i];
-                if base_def == 0.0 {
-                    continue;
+
+                powers[j] = if acc == 0.0 {
+                    single_gross_kw
+                } else {
+                    let combined_deficit = match self.superposition {
+                        WakeSuperposition::QuadraticSum => acc.sqrt(),
+                        WakeSuperposition::LinearSum => acc,
+                    };
+                    let v_eff = free_stream_speed_m_s * (1.0 - combined_deficit).max(0.0);
+                    self.power_curve
+                        .eval_kw_with_density_scale(v_eff, density_scale)
+                };
+            }
+        } else {
+            // Topological upwind-to-downwind sort (insertion sort fast path for typical farm sizes;
+            // matches exact tie-breaking by turbine index).
+            if nt <= 64 {
+                for k in 1..nt {
+                    let key = ws.topo_order[k];
+                    let key_d = ws.down_proj[key];
+                    let mut m = k;
+                    while m > 0 {
+                        let prev = ws.topo_order[m - 1];
+                        let prev_d = ws.down_proj[prev];
+                        if prev_d > key_d || (prev_d == key_d && prev > key) {
+                            ws.topo_order[m] = prev;
+                            m -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    ws.topo_order[m] = key;
                 }
-                let r_wake = r0 + kw * x_ij;
-                let d_ij = (cj - ws.cross_proj[i]).abs();
-                if d_ij >= r0 + r_wake {
-                    continue;
-                }
-                let phi = circle_overlap_fraction_unchecked(r0, r_wake, d_ij, inv_area);
-                if phi <= 0.0 {
-                    continue;
-                }
-                let ratio = r0 / r_wake;
-                let dv = base_def * ratio * ratio * phi;
-                match self.superposition {
-                    WakeSuperposition::QuadraticSum => acc += dv * dv,
-                    WakeSuperposition::LinearSum => acc += dv,
-                }
+            } else {
+                let down = &ws.down_proj;
+                ws.topo_order.sort_by(|&a, &b| {
+                    down[a]
+                        .partial_cmp(&down[b])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.cmp(&b))
+                });
             }
 
-            let combined_deficit = match self.superposition {
-                WakeSuperposition::QuadraticSum => acc.sqrt(),
-                WakeSuperposition::LinearSum => acc,
-            };
-            let v_eff = free_stream_speed_m_s * (1.0 - combined_deficit).max(0.0);
-            ws.effective_speeds[j] = v_eff;
-            ws.turbine_base_deficit[j] = match self.constant_base_deficit {
-                Some(bd) => bd,
-                None => {
-                    let ct = self.power_curve.eval_ct_unchecked(v_eff);
-                    1.0 - (1.0 - ct).sqrt()
+            for pos_j in 0..nt {
+                let j = ws.topo_order[pos_j];
+                let dj = ws.down_proj[j];
+                let cj = ws.cross_proj[j];
+                let mut acc = 0.0_f64;
+
+                for pos_i in 0..pos_j {
+                    let i = ws.topo_order[pos_i];
+                    let x_ij = dj - ws.down_proj[i];
+                    if x_ij <= 0.0 {
+                        continue;
+                    }
+                    let base_def = ws.turbine_base_deficit[i];
+                    if base_def == 0.0 {
+                        continue;
+                    }
+                    let r_wake = r0 + kw * x_ij;
+                    let d_ij = (cj - ws.cross_proj[i]).abs();
+                    if d_ij >= r0 + r_wake {
+                        continue;
+                    }
+                    let phi = circle_overlap_fraction_unchecked(r0, r_wake, d_ij, inv_area);
+                    if phi <= 0.0 {
+                        continue;
+                    }
+                    let ratio = r0 / r_wake;
+                    let dv = base_def * ratio * ratio * phi;
+                    match self.superposition {
+                        WakeSuperposition::QuadraticSum => acc += dv * dv,
+                        WakeSuperposition::LinearSum => acc += dv,
+                    }
                 }
-            };
-            ws.turbine_powers[j] = self
-                .power_curve
-                .eval_kw_with_density_scale(v_eff, density_scale);
+
+                if acc == 0.0 {
+                    ws.effective_speeds[j] = free_stream_speed_m_s;
+                    let ct = self.power_curve.eval_ct_unchecked(free_stream_speed_m_s);
+                    ws.turbine_base_deficit[j] = 1.0 - (1.0 - ct).sqrt();
+                    ws.turbine_powers[j] = single_gross_kw;
+                } else {
+                    let combined_deficit = match self.superposition {
+                        WakeSuperposition::QuadraticSum => acc.sqrt(),
+                        WakeSuperposition::LinearSum => acc,
+                    };
+                    let v_eff = free_stream_speed_m_s * (1.0 - combined_deficit).max(0.0);
+                    ws.effective_speeds[j] = v_eff;
+                    let ct = self.power_curve.eval_ct_unchecked(v_eff);
+                    ws.turbine_base_deficit[j] = 1.0 - (1.0 - ct).sqrt();
+                    ws.turbine_powers[j] = self
+                        .power_curve
+                        .eval_kw_with_density_scale(v_eff, density_scale);
+                }
+            }
         }
 
-        let net_power_kw = sum_raw_unrolled4(&ws.turbine_powers);
-        Ok((gross_power_kw, net_power_kw))
+        let net_power_kw = sum_raw_unrolled4(&ws.turbine_powers[..nt]);
+        (gross_power_kw, net_power_kw)
+    }
+
+    /// Evaluates `(gross_power_kw, net_power_kw)` for one hour reusing `ws` with zero heap allocations.
+    #[inline]
+    pub fn eval_hour_gross_net_kw(
+        &self,
+        free_stream_speed_m_s: f64,
+        wind_dir_deg: f64,
+        air_density_kg_m3: f64,
+        ws: &mut WakeWorkspace,
+    ) -> Result<(f64, f64)> {
+        check_non_negative("free_stream_speed_m_s", free_stream_speed_m_s)?;
+        check_finite("wind_dir_deg", wind_dir_deg)?;
+        check_positive("air_density_kg_m3", air_density_kg_m3)?;
+        ws.ensure_len(self.x_m.len());
+        Ok(self.eval_hour_gross_net_kw_unchecked(
+            free_stream_speed_m_s,
+            wind_dir_deg,
+            air_density_kg_m3,
+            ws,
+        ))
+    }
+
+    /// Evaluates a full hourly series into `out_gen_mw` reusing `ws` with zero heap
+    /// allocations, returning `(total_gross_kw, total_net_kw)`.
+    pub fn eval_slice_gross_net_mw_into(
+        &self,
+        hub_speeds_m_s: &[f64],
+        wind_dir_deg: &[f64],
+        temp_air_c: &[f64],
+        pressure_pa: f64,
+        ws: &mut WakeWorkspace,
+        out_gen_mw: &mut [f64],
+    ) -> Result<(f64, f64)> {
+        let n = out_gen_mw.len();
+        if hub_speeds_m_s.len() != n {
+            return Err(WindsolarError::DimensionMismatch {
+                expected: n,
+                actual: hub_speeds_m_s.len(),
+                context: "PreparedWindFarm::eval_slice_gross_net_mw_into (hub_speeds)",
+            });
+        }
+        if wind_dir_deg.len() != n {
+            return Err(WindsolarError::DimensionMismatch {
+                expected: n,
+                actual: wind_dir_deg.len(),
+                context: "PreparedWindFarm::eval_slice_gross_net_mw_into (wind_dir_deg)",
+            });
+        }
+        if temp_air_c.len() != n {
+            return Err(WindsolarError::DimensionMismatch {
+                expected: n,
+                actual: temp_air_c.len(),
+                context: "PreparedWindFarm::eval_slice_gross_net_mw_into (temp_air_c)",
+            });
+        }
+        check_positive("pressure_pa", pressure_pa)?;
+
+        let press_over_rd = pressure_pa / DRY_AIR_GAS_CONSTANT;
+        ws.ensure_len(self.x_m.len());
+
+        let mut gross_sum = KahanSum::new();
+        let mut net_sum = KahanSum::new();
+        for t in 0..n {
+            let v = hub_speeds_m_s[t];
+            let wd = wind_dir_deg[t];
+            let tc = temp_air_c[t];
+            if !v.is_finite() {
+                return Err(WindsolarError::NonFiniteValue {
+                    field: "hub_speeds_m_s",
+                    index: Some(t),
+                });
+            }
+            if !wd.is_finite() {
+                return Err(WindsolarError::NonFiniteValue {
+                    field: "wind_dir_deg",
+                    index: Some(t),
+                });
+            }
+            if !tc.is_finite() {
+                return Err(WindsolarError::NonFiniteValue {
+                    field: "temp_air_c",
+                    index: Some(t),
+                });
+            }
+            if v < 0.0 {
+                return Err(WindsolarError::InvalidInput {
+                    field: "free_stream_speed_m_s",
+                    reason: format!("expected non-negative value, got {v}"),
+                });
+            }
+            let temp_k = tc + 273.15;
+            if temp_k <= 0.0 {
+                return Err(WindsolarError::OutOfRange {
+                    field: "temp_air_c",
+                    value: tc,
+                    min: -273.14,
+                    max: 100.0,
+                });
+            }
+            let rho = press_over_rd / temp_k;
+            let (gross_kw, net_kw) = self.eval_hour_gross_net_kw_unchecked(v, wd, rho, ws);
+            gross_sum.add(gross_kw);
+            net_sum.add(net_kw);
+            out_gen_mw[t] = net_kw * 1e-3;
+        }
+        Ok((gross_sum.total(), net_sum.total()))
     }
 }
 

@@ -10,15 +10,15 @@ use crate::economics::{
     bootstrap_portfolio_risk_borrowed, resolve_num_threads, BootstrapConfig, MarketMetrics,
     PortfolioRiskResult, SiteRiskResult, SiteSeriesRef,
 };
-use crate::error::{check_positive, check_range, check_slice_finite, Result, WindsolarError};
-use crate::linalg::{sum_raw_unrolled4, KahanSum, NewtonConfig};
+use crate::error::{check_positive, check_range, Result, WindsolarError};
+use crate::linalg::{KahanSum, NewtonConfig};
 use crate::solar::{
     standard_pressure_pa, DecompositionModel, PreparedSolarSite, PvSystemSpec, SiteLocation,
-    SolarPositionConfig,
+    SolarEphemerisTable, SolarPositionConfig,
 };
 use crate::wind::{
-    fit_weibull_mle, CalmHandling, PreparedWindFarm, WakeWorkspace, WeibullFit, WindFarmLayout,
-    DRY_AIR_GAS_CONSTANT,
+    fit_weibull_mle_with_scratch, CalmHandling, PreparedWindFarm, WakeWorkspace, WeibullFit,
+    WeibullScratch, WindFarmLayout,
 };
 
 /// Generating asset technology deployed at a site.
@@ -151,7 +151,27 @@ fn validate_site_input(input: &SiteSimulationInput) -> Result<usize> {
     Ok(n)
 }
 
-fn simulate_single_site_physics(input: &SiteSimulationInput) -> Result<SitePhysicsOutput> {
+struct SitePhysicsWorkspace {
+    hub_speeds: Vec<f64>,
+    weibull_scratch: WeibullScratch,
+    wake_ws: WakeWorkspace,
+}
+
+impl SitePhysicsWorkspace {
+    fn new() -> Self {
+        Self {
+            hub_speeds: Vec::new(),
+            weibull_scratch: WeibullScratch::new(),
+            wake_ws: WakeWorkspace::new(0),
+        }
+    }
+}
+
+fn simulate_single_site_physics(
+    input: &SiteSimulationInput,
+    shared_ephem: Option<&SolarEphemerisTable>,
+    ws: &mut SitePhysicsWorkspace,
+) -> Result<SitePhysicsOutput> {
     let n = validate_site_input(input)?;
     match &input.technology {
         SiteTechnology::SolarPv {
@@ -162,17 +182,25 @@ fn simulate_single_site_physics(input: &SiteSimulationInput) -> Result<SitePhysi
             let prepared =
                 PreparedSolarSite::new(&input.location, pos_config, *decomp_model, spec)?;
             let mut generation_mw = vec![0.0_f64; n];
-            let mut clip_mw = vec![0.0_f64; n];
-            prepared.eval_slice_mw_into(
-                &input.day_of_year,
-                &input.hour_utc,
-                &input.ghi_w_m2,
-                &input.temp_air_c,
-                &input.wind_speed_m_s,
-                &mut generation_mw,
-                &mut clip_mw,
-            )?;
-            let total_clipped_mwh = sum_raw_unrolled4(&clip_mw);
+            let total_clipped_mwh = match shared_ephem {
+                Some(ephem) if ephem.matches(&input.day_of_year, &input.hour_utc, pos_config) => {
+                    prepared.eval_slice_mw_and_total_clip_with_ephemeris(
+                        ephem,
+                        &input.ghi_w_m2,
+                        &input.temp_air_c,
+                        &input.wind_speed_m_s,
+                        &mut generation_mw,
+                    )?
+                }
+                _ => prepared.eval_slice_mw_and_total_clip(
+                    &input.day_of_year,
+                    &input.hour_utc,
+                    &input.ghi_w_m2,
+                    &input.temp_air_c,
+                    &input.wind_speed_m_s,
+                    &mut generation_mw,
+                )?,
+            };
             Ok(SitePhysicsOutput {
                 capacity_mw: spec.ac_capacity_kw() * 1e-3,
                 generation_mw,
@@ -190,8 +218,6 @@ fn simulate_single_site_physics(input: &SiteSimulationInput) -> Result<SitePhysi
         } => {
             check_positive("anemometer_height_m", *anemometer_height_m)?;
             check_range("shear_alpha", *shear_alpha, 0.0, 0.6)?;
-            check_slice_finite("wind_speed_m_s", &input.wind_speed_m_s)?;
-            check_slice_finite("temp_air_c", &input.temp_air_c)?;
 
             let pressure_pa = match input.location.pressure_pa {
                 Some(p) => check_positive("pressure_pa", p)?,
@@ -200,55 +226,43 @@ fn simulate_single_site_physics(input: &SiteSimulationInput) -> Result<SitePhysi
             let hub_h = check_positive("hub_height_m", layout.power_curve.spec.hub_height_m)?;
             let shear_mult = (hub_h / *anemometer_height_m).powf(*shear_alpha);
 
-            let mut hub_speeds = vec![0.0_f64; n];
-            for (t, (&v_ref, dst)) in input
-                .wind_speed_m_s
-                .iter()
-                .zip(hub_speeds.iter_mut())
-                .enumerate()
-            {
+            ws.hub_speeds.clear();
+            ws.hub_speeds.reserve(n);
+            for (t, &v_ref) in input.wind_speed_m_s.iter().enumerate() {
+                if !v_ref.is_finite() {
+                    return Err(WindsolarError::NonFiniteValue {
+                        field: "wind_speed_m_s",
+                        index: Some(t),
+                    });
+                }
                 if v_ref < 0.0 {
                     return Err(WindsolarError::InvalidInput {
                         field: "wind_speed_m_s",
                         reason: format!("negative wind speed {v_ref} at index {t}"),
                     });
                 }
-                *dst = v_ref * shear_mult;
+                ws.hub_speeds.push(v_ref * shear_mult);
             }
-            let weibull_fit = fit_weibull_mle(&hub_speeds, *calm_handling, weibull_newton)?;
+            let weibull_fit = fit_weibull_mle_with_scratch(
+                &ws.hub_speeds,
+                *calm_handling,
+                weibull_newton,
+                &mut ws.weibull_scratch,
+            )?;
 
             let prepared_farm = PreparedWindFarm::new(layout)?;
-            let mut wake_ws = WakeWorkspace::new(prepared_farm.n_turbines());
-            let press_over_rd = pressure_pa / DRY_AIR_GAS_CONSTANT;
-
             let mut generation_mw = vec![0.0_f64; n];
-            let mut gross_sum = KahanSum::new();
-            let mut net_sum = KahanSum::new();
-            for t in 0..n {
-                let temp_k = input.temp_air_c[t] + 273.15;
-                if temp_k <= 0.0 {
-                    return Err(WindsolarError::OutOfRange {
-                        field: "temp_air_c",
-                        value: input.temp_air_c[t],
-                        min: -273.14,
-                        max: 100.0,
-                    });
-                }
-                let rho = press_over_rd / temp_k;
-                let (gross_kw, net_kw) = prepared_farm.eval_hour_gross_net_kw(
-                    hub_speeds[t],
-                    input.wind_dir_deg[t],
-                    rho,
-                    &mut wake_ws,
-                )?;
-                gross_sum.add(gross_kw);
-                net_sum.add(net_kw);
-                generation_mw[t] = net_kw * 1e-3;
-            }
+            let (gross_tot, net_tot) = prepared_farm.eval_slice_gross_net_mw_into(
+                &ws.hub_speeds,
+                &input.wind_dir_deg,
+                &input.temp_air_c,
+                pressure_pa,
+                &mut ws.wake_ws,
+                &mut generation_mw,
+            )?;
 
-            let gross_tot = gross_sum.total();
             let mean_array_efficiency = if gross_tot > 0.0 {
-                (net_sum.total() / gross_tot).clamp(0.0, 1.0)
+                (net_tot / gross_tot).clamp(0.0, 1.0)
             } else {
                 1.0
             };
@@ -282,7 +296,39 @@ pub fn simulate_fleet_parallel(
     let n_threads = resolve_num_threads(bootstrap_config.num_threads, n_sites);
     let chunk_size = n_sites.div_ceil(n_threads);
 
-    // Stage 1: Parallel per-site physics simulation
+    // Precompute shared UTC solar ephemeris table once when 2+ solar sites are present.
+    let mut solar_count = 0_usize;
+    let mut first_solar_idx: Option<usize> = None;
+    for (idx, site_in) in inputs.iter().enumerate() {
+        if matches!(site_in.technology, SiteTechnology::SolarPv { .. }) {
+            if first_solar_idx.is_none() {
+                first_solar_idx = Some(idx);
+            }
+            solar_count += 1;
+        }
+    }
+    let shared_ephem: Option<SolarEphemerisTable> = if solar_count >= 2 {
+        if let Some(idx) = first_solar_idx {
+            let site_in = &inputs[idx];
+            if let SiteTechnology::SolarPv { pos_config, .. } = &site_in.technology {
+                if validate_site_input(site_in).is_ok() {
+                    SolarEphemerisTable::build(&site_in.day_of_year, &site_in.hour_utc, pos_config)
+                        .ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let ephem_ref = shared_ephem.as_ref();
+
+    // Stage 1: Parallel per-site physics simulation with per-thread reusable workspace
     let physics_chunks: Result<Vec<Vec<(usize, SitePhysicsOutput)>>> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(n_threads);
         for t in 0..n_threads {
@@ -294,9 +340,10 @@ pub fn simulate_fleet_parallel(
             let slice = &inputs[start..end];
             handles.push(
                 scope.spawn(move || -> Result<Vec<(usize, SitePhysicsOutput)>> {
+                    let mut ws = SitePhysicsWorkspace::new();
                     let mut out = Vec::with_capacity(end - start);
                     for (offset, site_in) in slice.iter().enumerate() {
-                        let phys = simulate_single_site_physics(site_in)?;
+                        let phys = simulate_single_site_physics(site_in, ephem_ref, &mut ws)?;
                         out.push((start + offset, phys));
                     }
                     Ok(out)

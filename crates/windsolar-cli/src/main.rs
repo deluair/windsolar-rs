@@ -1180,86 +1180,118 @@ fn cmd_bench(args: &[String]) -> Result<String> {
     let tech_policy = parse_tech_policy(args)?;
     let calm_threshold = parse_f64_flag(args, "--calm-threshold", 0.0)?;
 
-    let (cold_e2e_ms, warm_e2e_ms, warm_compute_ms, summary) = if let Some(input_str) = input_opt {
-        let input_path = Path::new(input_str);
-        // Cold end-to-end run (includes first disk read + parse + physics + 30-yr bootstrap)
-        let t_cold = Instant::now();
-        let cols_cold = load_hourly_sites_columnar(input_path)?;
-        let min_h = cols_cold
-            .iter()
-            .map(|c| c.day_of_year.len())
-            .min()
-            .unwrap_or(1);
-        let max_h = cols_cold
-            .iter()
-            .map(|c| c.day_of_year.len())
-            .max()
-            .unwrap_or(1);
-        let inputs_cold =
-            build_site_inputs_from_columnar(cols_cold, decomp_model, tech_policy, calm_threshold)?;
-        let cfg = BootstrapConfig {
-            horizon_years: horizon,
-            hours_per_year: min_h.clamp(1, 8760),
-            n_replications: reps,
-            method: BootstrapMethod::CircularBlock {
-                block_len_hours: block_h.min(min_h.max(1)),
-            },
-            synchronize_sites: min_h == max_h,
-            seed,
-            num_threads: threads_opt,
-            ..BootstrapConfig::default()
+    let (cold_e2e_ms, warm_e2e_ms, warm_compute_ms, threads_1_compute_ms, summary) =
+        if let Some(input_str) = input_opt {
+            let input_path = Path::new(input_str);
+            // Cold end-to-end run (includes first disk read + parse + physics + 30-yr bootstrap)
+            let t_cold = Instant::now();
+            let cols_cold = load_hourly_sites_columnar(input_path)?;
+            let min_h = cols_cold
+                .iter()
+                .map(|c| c.day_of_year.len())
+                .min()
+                .unwrap_or(1);
+            let max_h = cols_cold
+                .iter()
+                .map(|c| c.day_of_year.len())
+                .max()
+                .unwrap_or(1);
+            let inputs_cold = build_site_inputs_from_columnar(
+                cols_cold,
+                decomp_model,
+                tech_policy,
+                calm_threshold,
+            )?;
+            let cfg = BootstrapConfig {
+                horizon_years: horizon,
+                hours_per_year: min_h.clamp(1, 8760),
+                n_replications: reps,
+                method: BootstrapMethod::CircularBlock {
+                    block_len_hours: block_h.min(min_h.max(1)),
+                },
+                synchronize_sites: min_h == max_h,
+                seed,
+                num_threads: threads_opt,
+                ..BootstrapConfig::default()
+            };
+            let mut last_summary = simulate_fleet_parallel(&inputs_cold, &cfg)?;
+            let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+            // Warm end-to-end runs
+            let mut e2e_times = Vec::with_capacity(runs);
+            for _ in 0..runs {
+                let t = Instant::now();
+                let cols = load_hourly_sites_columnar(input_path)?;
+                let inputs = build_site_inputs_from_columnar(
+                    cols,
+                    decomp_model,
+                    tech_policy,
+                    calm_threshold,
+                )?;
+                last_summary = simulate_fleet_parallel(&inputs, &cfg)?;
+                e2e_times.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+
+            // Warm compute-only runs (in-memory inputs already loaded)
+            let mut comp_times = Vec::with_capacity(runs);
+            for _ in 0..runs {
+                let t = Instant::now();
+                last_summary = simulate_fleet_parallel(&inputs_cold, &cfg)?;
+                comp_times.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+
+            let t1_ms = if threads_used == 1 {
+                median_f64(&comp_times)
+            } else {
+                let cfg_1t = BootstrapConfig {
+                    num_threads: Some(1),
+                    ..cfg
+                };
+                let t1 = Instant::now();
+                let _ = simulate_fleet_parallel(&inputs_cold, &cfg_1t)?;
+                t1.elapsed().as_secs_f64() * 1000.0
+            };
+
+            (cold_ms, e2e_times, comp_times, t1_ms, last_summary)
+        } else {
+            let n_sites = parse_usize_flag(args, "--sites", 500)?;
+            let n_hours = parse_usize_flag(args, "--hours", 8760)?;
+            let inputs = build_synthetic_fleet(n_sites, n_hours, seed, tech_policy)?;
+            let cfg = BootstrapConfig {
+                horizon_years: horizon,
+                hours_per_year: n_hours.min(8760),
+                n_replications: reps,
+                method: BootstrapMethod::CircularBlock {
+                    block_len_hours: block_h.min(n_hours),
+                },
+                synchronize_sites: true,
+                seed,
+                num_threads: threads_opt,
+                ..BootstrapConfig::default()
+            };
+            let t_cold = Instant::now();
+            let mut last_summary = simulate_fleet_parallel(&inputs, &cfg)?;
+            let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+            let mut comp_times = Vec::with_capacity(runs);
+            for _ in 0..runs {
+                let t = Instant::now();
+                last_summary = simulate_fleet_parallel(&inputs, &cfg)?;
+                comp_times.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let t1_ms = if threads_used == 1 {
+                median_f64(&comp_times)
+            } else {
+                let cfg_1t = BootstrapConfig {
+                    num_threads: Some(1),
+                    ..cfg
+                };
+                let t1 = Instant::now();
+                let _ = simulate_fleet_parallel(&inputs, &cfg_1t)?;
+                t1.elapsed().as_secs_f64() * 1000.0
+            };
+            (cold_ms, comp_times.clone(), comp_times, t1_ms, last_summary)
         };
-        let mut last_summary = simulate_fleet_parallel(&inputs_cold, &cfg)?;
-        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
-
-        // Warm end-to-end runs
-        let mut e2e_times = Vec::with_capacity(runs);
-        for _ in 0..runs {
-            let t = Instant::now();
-            let cols = load_hourly_sites_columnar(input_path)?;
-            let inputs =
-                build_site_inputs_from_columnar(cols, decomp_model, tech_policy, calm_threshold)?;
-            last_summary = simulate_fleet_parallel(&inputs, &cfg)?;
-            e2e_times.push(t.elapsed().as_secs_f64() * 1000.0);
-        }
-
-        // Warm compute-only runs (in-memory inputs already loaded)
-        let mut comp_times = Vec::with_capacity(runs);
-        for _ in 0..runs {
-            let t = Instant::now();
-            last_summary = simulate_fleet_parallel(&inputs_cold, &cfg)?;
-            comp_times.push(t.elapsed().as_secs_f64() * 1000.0);
-        }
-
-        (cold_ms, e2e_times, comp_times, last_summary)
-    } else {
-        let n_sites = parse_usize_flag(args, "--sites", 500)?;
-        let n_hours = parse_usize_flag(args, "--hours", 8760)?;
-        let inputs = build_synthetic_fleet(n_sites, n_hours, seed, tech_policy)?;
-        let cfg = BootstrapConfig {
-            horizon_years: horizon,
-            hours_per_year: n_hours.min(8760),
-            n_replications: reps,
-            method: BootstrapMethod::CircularBlock {
-                block_len_hours: block_h.min(n_hours),
-            },
-            synchronize_sites: true,
-            seed,
-            num_threads: threads_opt,
-            ..BootstrapConfig::default()
-        };
-        let t_cold = Instant::now();
-        let mut last_summary = simulate_fleet_parallel(&inputs, &cfg)?;
-        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
-
-        let mut comp_times = Vec::with_capacity(runs);
-        for _ in 0..runs {
-            let t = Instant::now();
-            last_summary = simulate_fleet_parallel(&inputs, &cfg)?;
-            comp_times.push(t.elapsed().as_secs_f64() * 1000.0);
-        }
-        (cold_ms, comp_times.clone(), comp_times, last_summary)
-    };
 
     let median_e2e_ms = median_f64(&warm_e2e_ms);
     let min_e2e_ms = warm_e2e_ms.iter().copied().fold(f64::INFINITY, f64::min);
@@ -1272,6 +1304,11 @@ fn cmd_bench(args: &[String]) -> Result<String> {
         (summary.total_site_hours as f64) / (median_compute_ms * 1e-3)
     } else {
         0.0
+    };
+    let scaling_speedup = if median_compute_ms > 0.0 {
+        threads_1_compute_ms / median_compute_ms
+    } else {
+        1.0
     };
     let agg = compute_fleet_aggregates(&summary);
 
@@ -1288,12 +1325,21 @@ fn cmd_bench(args: &[String]) -> Result<String> {
     jw.field_usize("n_replications", reps);
     jw.field_usize("horizon_years", horizon);
     jw.field_f64("cold_e2e_ms", cold_e2e_ms);
+    jw.field_f64("scale_ms_median", median_e2e_ms);
+    jw.field_f64("scale_compute_ms_median", median_compute_ms);
     jw.field_f64("median_ms", median_e2e_ms);
     jw.field_f64("median_e2e_ms", median_e2e_ms);
     jw.field_f64("min_e2e_ms", min_e2e_ms);
     jw.field_f64("median_compute_ms", median_compute_ms);
     jw.field_f64("min_compute_ms", min_compute_ms);
     jw.field_f64("throughput_site_hours_per_sec", throughput);
+
+    jw.begin_object_field("threads_scaling");
+    jw.field_f64("threads_1_ms", threads_1_compute_ms);
+    jw.field_usize("threads_n", threads_used);
+    jw.field_f64("threads_n_ms", median_compute_ms);
+    jw.field_f64("speedup", scaling_speedup);
+    jw.end_object();
 
     jw.begin_array_field("warm_e2e_runs_ms");
     for &ms in &warm_e2e_ms {

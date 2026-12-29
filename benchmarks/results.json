@@ -2,7 +2,7 @@
   "repo": "windsolar-rs",
   "crate": "windsolar",
   "domain": "energy",
-  "measured_at_utc": "2026-12-29T05:16:55Z",
+  "measured_at_utc": "2026-12-29T17:14:27Z",
   "primary_host": "b3",
   "engines": {
     "rust_b3": null,
@@ -242,7 +242,7 @@
           "portfolio_npv_p99_usd": 82219745.7438146,
           "diversification_benefit_p90_usd": 35871.804033726454
         },
-        "elapsed_ms": 57.9975779983215
+        "elapsed_ms": 59.8076060123276
       },
       "eia923_real": {
         "input": "/tmp/rust-econ-fleet/real_data/eia_form923_gen_fuel_real.csv",
@@ -270,7 +270,7 @@
           0.0,
           0.0
         ],
-        "elapsed_ms": 38.16951101180166
+        "elapsed_ms": 34.73433101316914
       },
       "scale": {
         "num_sites": 500,
@@ -302,25 +302,27 @@
         "runs": 3,
         "n_replications": 500,
         "horizon_years": 30,
-        "cold_load_ms": 1735.698214994045,
-        "cold_e2e_ms": 6891.328487981809,
-        "median_e2e_ms": 7243.967316986527,
-        "min_e2e_ms": 6742.564041982405,
-        "median_compute_ms": 4960.905462998198,
-        "min_compute_ms": 4879.3659360089805,
+        "cold_load_ms": 1801.2196150084492,
+        "cold_e2e_ms": 6723.789854993811,
+        "median_e2e_ms": 6928.8651589886285,
+        "min_e2e_ms": 6745.151095004985,
+        "median_compute_ms": 4914.726212009555,
+        "min_compute_ms": 4877.842937974492,
         "warm_e2e_runs_ms": [
-          7381.908922980074,
-          7243.967316986527,
-          6742.564041982405
+          6928.8651589886285,
+          6745.151095004985,
+          7083.01240199944
         ],
         "warm_compute_runs_ms": [
-          5107.164482004009,
-          4960.905462998198,
-          4879.3659360089805
+          5088.666171010118,
+          4914.726212009555,
+          4877.842937974492
         ],
-        "peak_rss_mb": 1911.40234375
+        "peak_rss_mb": 1911.03515625
       },
-      "peak_rss_mb": 1911.40234375
+      "scale_ms_median": 6928.8651589886285,
+      "scale_compute_ms_median": 4914.726212009555,
+      "peak_rss_mb": 1911.03515625
     },
     "r_m5": {
       "engine": "R",
@@ -556,20 +558,20 @@
           "portfolio_npv_p99_usd": 82094847.60444859,
           "diversification_benefit_p90_usd": 14793.235207408667
         },
-        "elapsed_ms": 333.00000000000006
+        "elapsed_ms": 345.00000000000006
       },
-      "parity_ms": 333.00000000000006,
-      "scale_ms_median": 1817.0000000000002,
+      "parity_ms": 345.00000000000006,
+      "scale_ms_median": 1921.9999999999998,
       "scale_runs_ms": [
-        2260,
-        1769.0000000000002,
-        1817.0000000000002
+        2500,
+        1880.0000000000002,
+        1921.9999999999998
       ],
-      "scale_compute_ms_median": 1561,
+      "scale_compute_ms_median": 1655.0000000000002,
       "scale_compute_runs_ms": [
-        1756,
-        1522.0000000000002,
-        1561
+        1952.0000000000002,
+        1618.0000000000002,
+        1655.0000000000002
       ],
       "scale_n": 4380000,
       "scale_metrics": {
@@ -602,19 +604,19 @@
         "runs": 3,
         "n_replications": 500,
         "horizon_years": 30,
-        "median_e2e_ms": 1817.0000000000002,
-        "min_e2e_ms": 1769.0000000000002,
-        "median_compute_ms": 1561,
-        "min_compute_ms": 1522.0000000000002,
+        "median_e2e_ms": 1921.9999999999998,
+        "min_e2e_ms": 1880.0000000000002,
+        "median_compute_ms": 1655.0000000000002,
+        "min_compute_ms": 1618.0000000000002,
         "warm_e2e_runs_ms": [
-          2260,
-          1769.0000000000002,
-          1817.0000000000002
+          2500,
+          1880.0000000000002,
+          1921.9999999999998
         ],
         "warm_compute_runs_ms": [
-          1756,
-          1522.0000000000002,
-          1561
+          1952.0000000000002,
+          1618.0000000000002,
+          1655.0000000000002
         ]
       }
     },
@@ -625,22 +627,30 @@
       "threads": 10,
       "n_replications": 500,
       "horizon_years": 30,
-      "cold_e2e_ms": 801.2201249999999,
-      "median_ms": 835.725375,
-      "median_e2e_ms": 835.725375,
-      "min_e2e_ms": 835.501167,
-      "median_compute_ms": 148.580666,
-      "min_compute_ms": 144.253792,
-      "throughput_site_hours_per_sec": 29478936.377899934,
+      "cold_e2e_ms": 192.857,
+      "scale_ms_median": 169.74475,
+      "scale_compute_ms_median": 88.638459,
+      "median_ms": 169.74475,
+      "median_e2e_ms": 169.74475,
+      "min_e2e_ms": 157.894334,
+      "median_compute_ms": 88.638459,
+      "min_compute_ms": 86.232791,
+      "throughput_site_hours_per_sec": 49414216.46330742,
+      "threads_scaling": {
+        "threads_1_ms": 426.94862500000005,
+        "threads_n": 10,
+        "threads_n_ms": 88.638459,
+        "speedup": 4.8167424142606095
+      },
       "warm_e2e_runs_ms": [
-        841.863,
-        835.725375,
-        835.501167
+        175.015958,
+        169.74475,
+        157.894334
       ],
       "warm_compute_runs_ms": [
-        144.253792,
-        148.580666,
-        151.450333
+        88.638459,
+        90.57441700000001,
+        86.232791
       ],
       "num_sites": 500,
       "total_site_hours": 4380000,
@@ -655,9 +665,9 @@
       "mean_weibull_k": 2.051992563480526,
       "mean_weibull_c": 8.517202069418536,
       "mean_wake_array_efficiency": 0.9761416127711986,
-      "total_clipped_mwh": 24770.307303635625,
+      "total_clipped_mwh": 24770.30730363563,
       "portfolio_npv_mean_usd": 9320199894.089495,
-      "portfolio_npv_std_usd": 43101082.00703861,
+      "portfolio_npv_std_usd": 43101082.0070386,
       "portfolio_npv_p50_usd": 9321112197.308823,
       "portfolio_npv_p90_usd": 9264696892.401884,
       "portfolio_npv_p99_usd": 9230776824.649666,
@@ -902,20 +912,20 @@
           "portfolio_npv_p99_usd": 82274733.67723268,
           "diversification_benefit_p90_usd": 4719.412174239755
         },
-        "elapsed_ms": 847
+        "elapsed_ms": 878
       },
-      "parity_ms": 847,
-      "scale_ms_median": 10717,
+      "parity_ms": 878,
+      "scale_ms_median": 10270,
       "scale_runs_ms": [
-        11025,
-        10717,
-        10691
+        10925,
+        10270,
+        9995
       ],
-      "scale_compute_ms_median": 3695,
+      "scale_compute_ms_median": 3536,
       "scale_compute_runs_ms": [
-        3695,
-        3497,
-        3945
+        4001,
+        3536,
+        3503
       ],
       "scale_n": 4380000,
       "scale_metrics": {
@@ -948,19 +958,19 @@
         "runs": 3,
         "n_replications": 500,
         "horizon_years": 30,
-        "median_e2e_ms": 10717,
-        "min_e2e_ms": 10691,
-        "median_compute_ms": 3695,
-        "min_compute_ms": 3497,
+        "median_e2e_ms": 10270,
+        "min_e2e_ms": 9995,
+        "median_compute_ms": 3536,
+        "min_compute_ms": 3503,
         "warm_e2e_runs_ms": [
-          11025,
-          10717,
-          10691
+          10925,
+          10270,
+          9995
         ],
         "warm_compute_runs_ms": [
-          3695,
-          3497,
-          3945
+          4001,
+          3536,
+          3503
         ]
       }
     },
@@ -971,22 +981,30 @@
       "threads": 10,
       "n_replications": 500,
       "horizon_years": 30,
-      "cold_e2e_ms": 1188.428958,
-      "median_ms": 996.676417,
-      "median_e2e_ms": 996.676417,
-      "min_e2e_ms": 989.4266670000001,
-      "median_compute_ms": 235.19654200000002,
-      "min_compute_ms": 210.028834,
-      "throughput_site_hours_per_sec": 18622722.777956486,
+      "cold_e2e_ms": 396.94075000000004,
+      "scale_ms_median": 244.931917,
+      "scale_compute_ms_median": 115.206166,
+      "median_ms": 244.931917,
+      "median_e2e_ms": 244.931917,
+      "min_e2e_ms": 226.879583,
+      "median_compute_ms": 115.206166,
+      "min_compute_ms": 110.741709,
+      "throughput_site_hours_per_sec": 38018798.40355073,
+      "threads_scaling": {
+        "threads_1_ms": 528.50675,
+        "threads_n": 10,
+        "threads_n_ms": 115.206166,
+        "speedup": 4.587486662823238
+      },
       "warm_e2e_runs_ms": [
-        1003.3518329999999,
-        989.4266670000001,
-        996.676417
+        256.752042,
+        244.931917,
+        226.879583
       ],
       "warm_compute_runs_ms": [
-        210.028834,
-        235.19654200000002,
-        240.386125
+        115.206166,
+        110.741709,
+        124.744625
       ],
       "num_sites": 500,
       "total_site_hours": 4380000,
@@ -1001,9 +1019,9 @@
       "mean_weibull_k": 2.051992563480526,
       "mean_weibull_c": 8.517202069418536,
       "mean_wake_array_efficiency": 0.9761416127711986,
-      "total_clipped_mwh": 24770.307303635625,
+      "total_clipped_mwh": 24770.30730363563,
       "portfolio_npv_mean_usd": 9320199894.089495,
-      "portfolio_npv_std_usd": 43101082.00703861,
+      "portfolio_npv_std_usd": 43101082.0070386,
       "portfolio_npv_p50_usd": 9321112197.308823,
       "portfolio_npv_p90_usd": 9264696892.401884,
       "portfolio_npv_p99_usd": 9230776824.649666,
@@ -1021,22 +1039,30 @@
       "threads": 10,
       "n_replications": 500,
       "horizon_years": 30,
-      "cold_e2e_ms": 892.838583,
-      "median_ms": 901.576834,
-      "median_e2e_ms": 901.576834,
-      "min_e2e_ms": 895.737958,
-      "median_compute_ms": 167.014209,
-      "min_compute_ms": 166.937666,
-      "throughput_site_hours_per_sec": 26225313.55999776,
+      "cold_e2e_ms": 222.321042,
+      "scale_ms_median": 235.834208,
+      "scale_compute_ms_median": 121.875125,
+      "median_ms": 235.834208,
+      "median_e2e_ms": 235.834208,
+      "min_e2e_ms": 224.887375,
+      "median_compute_ms": 121.875125,
+      "min_compute_ms": 120.479375,
+      "throughput_site_hours_per_sec": 35938424.67853879,
+      "threads_scaling": {
+        "threads_1_ms": 526.608333,
+        "threads_n": 10,
+        "threads_n_ms": 121.875125,
+        "speedup": 4.320884454477483
+      },
       "warm_e2e_runs_ms": [
-        904.5385419999999,
-        895.737958,
-        901.576834
+        235.834208,
+        224.887375,
+        238.35287499999998
       ],
       "warm_compute_runs_ms": [
-        166.937666,
-        168.581708,
-        167.014209
+        122.267,
+        120.479375,
+        121.875125
       ],
       "num_sites": 500,
       "total_site_hours": 4380000,
@@ -1051,9 +1077,9 @@
       "mean_weibull_k": 2.051992563480526,
       "mean_weibull_c": 8.517202069418536,
       "mean_wake_array_efficiency": 0.9761416127711986,
-      "total_clipped_mwh": 24770.307303635625,
+      "total_clipped_mwh": 24770.30730363563,
       "portfolio_npv_mean_usd": 9320199894.089495,
-      "portfolio_npv_std_usd": 43101082.00703861,
+      "portfolio_npv_std_usd": 43101082.0070386,
       "portfolio_npv_p50_usd": 9321112197.308823,
       "portfolio_npv_p90_usd": 9264696892.401884,
       "portfolio_npv_p99_usd": 9230776824.649666,
@@ -1299,7 +1325,7 @@
           "portfolio_npv_p99_usd": 82219745.7438146,
           "diversification_benefit_p90_usd": 35871.804033756256
         },
-        "elapsed_ms": 32.62945800088346
+        "elapsed_ms": 46.535291941836476
       },
       "eia923_real": {
         "input": "/Volumes/m4ssd/rust-econ-fleet/real_data/eia_form923_gen_fuel_real.csv",
@@ -1327,7 +1353,7 @@
           0.0,
           0.0
         ],
-        "elapsed_ms": 27.36862504389137
+        "elapsed_ms": 30.747917015105486
       },
       "scale": {
         "num_sites": 500,
@@ -1359,25 +1385,27 @@
         "runs": 3,
         "n_replications": 500,
         "horizon_years": 30,
-        "cold_load_ms": 867.0423330040649,
-        "cold_e2e_ms": 3651.59595804289,
-        "median_e2e_ms": 3473.0150419054553,
-        "min_e2e_ms": 3462.770791957155,
-        "median_compute_ms": 2632.871708017774,
-        "min_compute_ms": 2629.276124993339,
+        "cold_load_ms": 1115.2375420788303,
+        "cold_e2e_ms": 5630.414791987278,
+        "median_e2e_ms": 3861.1234579002485,
+        "min_e2e_ms": 3485.1916250772774,
+        "median_compute_ms": 2636.2119999248534,
+        "min_compute_ms": 2634.0093329781666,
         "warm_e2e_runs_ms": [
-          3488.930292078294,
-          3473.0150419054553,
-          3462.770791957155
+          4382.233917014673,
+          3861.1234579002485,
+          3485.1916250772774
         ],
         "warm_compute_runs_ms": [
-          2635.564750060439,
-          2629.276124993339,
-          2632.871708017774
+          2637.586041004397,
+          2636.2119999248534,
+          2634.0093329781666
         ],
-        "peak_rss_mb": 3012.28125
+        "peak_rss_mb": 3104.359375
       },
-      "peak_rss_mb": 3012.28125
+      "scale_ms_median": 3861.1234579002485,
+      "scale_compute_ms_median": 2636.2119999248534,
+      "peak_rss_mb": 3104.359375
     },
     "rust_ms5": {
       "command": "bench",
@@ -1386,22 +1414,30 @@
       "threads": 18,
       "n_replications": 500,
       "horizon_years": 30,
-      "cold_e2e_ms": 728.520667,
-      "median_ms": 689.307417,
-      "median_e2e_ms": 689.307417,
-      "min_e2e_ms": 683.539875,
-      "median_compute_ms": 63.787166000000006,
-      "min_compute_ms": 63.500792,
-      "throughput_site_hours_per_sec": 68665850.4314175,
+      "cold_e2e_ms": 83.56420800000001,
+      "scale_ms_median": 85.144292,
+      "scale_compute_ms_median": 45.611875000000005,
+      "median_ms": 85.144292,
+      "median_e2e_ms": 85.144292,
+      "min_e2e_ms": 84.82008400000001,
+      "median_compute_ms": 45.611875000000005,
+      "min_compute_ms": 44.844916999999995,
+      "throughput_site_hours_per_sec": 96027624.38509707,
+      "threads_scaling": {
+        "threads_1_ms": 392.10508300000004,
+        "threads_n": 18,
+        "threads_n_ms": 45.611875000000005,
+        "speedup": 8.596556993107606
+      },
       "warm_e2e_runs_ms": [
-        689.307417,
-        690.588125,
-        683.539875
+        85.144292,
+        84.82008400000001,
+        87.579084
       ],
       "warm_compute_runs_ms": [
-        63.968250000000005,
-        63.787166000000006,
-        63.500792
+        44.844916999999995,
+        45.611875000000005,
+        46.004166
       ],
       "num_sites": 500,
       "total_site_hours": 4380000,
@@ -1416,9 +1452,9 @@
       "mean_weibull_k": 2.051992563480526,
       "mean_weibull_c": 8.517202069418536,
       "mean_wake_array_efficiency": 0.9761416127711986,
-      "total_clipped_mwh": 24770.307303635625,
+      "total_clipped_mwh": 24770.30730363563,
       "portfolio_npv_mean_usd": 9320199894.089495,
-      "portfolio_npv_std_usd": 43101082.00703861,
+      "portfolio_npv_std_usd": 43101082.0070386,
       "portfolio_npv_p50_usd": 9321112197.308823,
       "portfolio_npv_p90_usd": 9264696892.401884,
       "portfolio_npv_p99_usd": 9230776824.649666,

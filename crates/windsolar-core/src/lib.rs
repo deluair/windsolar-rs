@@ -43,7 +43,7 @@ pub use io::{
 };
 pub use linalg::{
     dot_unrolled4, sum_unrolled4, BivariateWelford, CubicSpline, DenseMatrix, KahanSum,
-    NewtonConfig, SplineBoundary, WelfordAccumulator,
+    LinalgScratch, NewtonConfig, SplineBoundary, WelfordAccumulator,
 };
 pub use pipeline::{
     FleetSimulationSummary, SiteSimulationInput, SiteSimulationResult, SiteTechnology,

@@ -257,7 +257,11 @@ fn cli_bench_synthetic_and_csv_modes_succeed() {
     assert!(stdout_syn.contains("\"input\":\"synthetic\""));
     assert!(stdout_syn.contains("\"runs\":2"));
     assert!(stdout_syn.contains("\"cold_e2e_ms\":"));
+    assert!(stdout_syn.contains("\"scale_ms_median\":"));
+    assert!(stdout_syn.contains("\"scale_compute_ms_median\":"));
     assert!(stdout_syn.contains("\"median_compute_ms\":"));
+    assert!(stdout_syn.contains("\"threads_scaling\":{"));
+    assert!(stdout_syn.contains("\"threads_1_ms\":"));
     assert!(stdout_syn.contains("\"throughput_site_hours_per_sec\":"));
     assert!(json_path.exists());
     let _ = fs::remove_file(&json_path);

@@ -467,10 +467,464 @@ fn split_unquoted_ranges(line: &str, ranges: &mut Vec<(usize, usize)>) {
     ranges.push((start, bytes.len()));
 }
 
-/// High-throughput zero-allocation-per-row streaming loader that groups an hourly
-/// site CSV directly into contiguous columnar arrays per site.
+#[inline]
+fn split_unquoted_byte_ranges(bytes: &[u8], ranges: &mut Vec<(usize, usize)>) {
+    ranges.clear();
+    let mut start = 0_usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b',' {
+            ranges.push((start, i));
+            start = i + 1;
+        }
+    }
+    ranges.push((start, bytes.len()));
+}
+
+#[inline]
+fn trim_ascii_bytes(mut b: &[u8]) -> &[u8] {
+    while let Some(&first) = b.first() {
+        if first.is_ascii_whitespace() {
+            b = &b[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = b.last() {
+        if last.is_ascii_whitespace() {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+/// Bit-exact Clinger-theorem fast path for simple ASCII decimal floats:
+/// when `mantissa < 2^53` and `0 <= frac_digits <= 22`, both operands of
+/// `(mantissa as f64) / POW10[frac_digits]` are exact in binary64, so IEEE-754
+/// division yields the exact same correctly-rounded value as `str::parse::<f64>()`.
+#[inline]
+fn parse_fast_f64_bytes(raw: &[u8]) -> Option<f64> {
+    const POW10: [f64; 23] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+        1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    ];
+    const MAX_EXACT_MANTISSA: u64 = (1_u64 << 53) - 1;
+
+    let b = trim_ascii_bytes(raw);
+    if b.is_empty() {
+        return None;
+    }
+    let (neg, digits) = match b[0] {
+        b'-' => (true, &b[1..]),
+        b'+' => (false, &b[1..]),
+        _ => (false, b),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut mantissa = 0_u64;
+    let mut frac_digits = 0_usize;
+    let mut seen_dot = false;
+    let mut n_digits = 0_usize;
+
+    for &ch in digits {
+        if ch.is_ascii_digit() {
+            let d = u64::from(ch - b'0');
+            if mantissa > (MAX_EXACT_MANTISSA - d) / 10 {
+                return None;
+            }
+            mantissa = mantissa * 10 + d;
+            n_digits += 1;
+            if seen_dot {
+                frac_digits += 1;
+            }
+        } else if ch == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            return None;
+        }
+    }
+    if n_digits == 0 || frac_digits >= POW10.len() {
+        return None;
+    }
+    let mag = if frac_digits == 0 {
+        mantissa as f64
+    } else {
+        (mantissa as f64) / POW10[frac_digits]
+    };
+    Some(if neg { -mag } else { mag })
+}
+
+#[inline]
+fn parse_clean_f64_bytes(raw: &[u8], line: usize, col: usize) -> Result<f64> {
+    if let Some(val) = parse_fast_f64_bytes(raw) {
+        return check_finite("csv_f64", val);
+    }
+    let s = std::str::from_utf8(raw).map_err(|e| WindsolarError::ParseError {
+        line,
+        column: Some(col),
+        message: format!("invalid UTF-8 in CSV field: {e}"),
+    })?;
+    parse_clean_f64(s, line, col)
+}
+
+#[inline]
+fn parse_opt_f64_bytes(raw: &[u8]) -> Option<f64> {
+    let trimmed = trim_ascii_bytes(raw);
+    if trimmed.is_empty() || trimmed == b"." || trimmed == b"-" {
+        return None;
+    }
+    if let Some(val) = parse_fast_f64_bytes(trimmed) {
+        return if val.is_finite() { Some(val) } else { None };
+    }
+    std::str::from_utf8(trimmed)
+        .ok()
+        .and_then(parse_eia_opt_f64)
+}
+
+#[inline]
+fn parse_u16_bytes(raw: &[u8], line: usize, col: usize) -> Result<u16> {
+    let b = trim_ascii_bytes(raw);
+    if !b.is_empty() && b.len() <= 5 {
+        let mut acc = 0_u32;
+        let mut ok = true;
+        for &ch in b {
+            if ch.is_ascii_digit() {
+                acc = acc * 10 + u32::from(ch - b'0');
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok && acc <= u32::from(u16::MAX) {
+            return Ok(acc as u16);
+        }
+    }
+    let s = std::str::from_utf8(b).map_err(|e| WindsolarError::ParseError {
+        line,
+        column: Some(col),
+        message: format!("invalid UTF-8 in day_of_year: {e}"),
+    })?;
+    s.parse::<u16>().map_err(|e| WindsolarError::ParseError {
+        line,
+        column: Some(col),
+        message: format!("invalid day_of_year: {e}"),
+    })
+}
+
+#[inline]
+fn parse_i32_bytes(raw: &[u8], line: usize, col: usize) -> Result<i32> {
+    let b = trim_ascii_bytes(raw);
+    if !b.is_empty() && b.len() <= 9 {
+        let (neg, digits) = if b[0] == b'-' {
+            (true, &b[1..])
+        } else if b[0] == b'+' {
+            (false, &b[1..])
+        } else {
+            (false, b)
+        };
+        if !digits.is_empty() {
+            let mut acc = 0_i64;
+            let mut ok = true;
+            for &ch in digits {
+                if ch.is_ascii_digit() {
+                    acc = acc * 10 + i64::from(ch - b'0');
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let signed = if neg { -acc } else { acc };
+                if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&signed) {
+                    return Ok(signed as i32);
+                }
+            }
+        }
+    }
+    let s = std::str::from_utf8(b).map_err(|e| WindsolarError::ParseError {
+        line,
+        column: Some(col),
+        message: format!("invalid UTF-8 in year: {e}"),
+    })?;
+    s.parse::<i32>().map_err(|e| WindsolarError::ParseError {
+        line,
+        column: Some(col),
+        message: format!("invalid year: {e}"),
+    })
+}
+
+#[derive(Clone, Copy)]
+struct HourlyColSpec {
+    c_site: usize,
+    c_year: Option<usize>,
+    c_doy: usize,
+    c_hour: usize,
+    c_lat: usize,
+    c_lon: usize,
+    c_elev: Option<usize>,
+    c_ghi: usize,
+    c_temp: usize,
+    c_ws: usize,
+    c_wd: Option<usize>,
+    c_pres: Option<usize>,
+    c_lmp: usize,
+    c_tech: Option<usize>,
+    c_cap: Option<usize>,
+    c_tilt: Option<usize>,
+    c_az: Option<usize>,
+    min_cols: usize,
+    n_hdr: usize,
+}
+
+fn new_columnar_site_from_bytes(
+    site_id_bytes: &[u8],
+    raw_line: &[u8],
+    ranges: &[(usize, usize)],
+    spec: HourlyColSpec,
+    line_num: usize,
+) -> Result<HourlySiteColumnar> {
+    let field_count = ranges.len();
+    let gf = |col: usize| -> &[u8] {
+        let (a, b) = ranges[col];
+        &raw_line[a..b]
+    };
+    let site_str = std::str::from_utf8(site_id_bytes).map_err(|e| WindsolarError::ParseError {
+        line: line_num,
+        column: Some(spec.c_site + 1),
+        message: format!("invalid UTF-8 in site_id: {e}"),
+    })?;
+    let lat = parse_clean_f64_bytes(gf(spec.c_lat), line_num, spec.c_lat + 1)?;
+    let lon = parse_clean_f64_bytes(gf(spec.c_lon), line_num, spec.c_lon + 1)?;
+    let elev = match spec.c_elev {
+        Some(col) if col < field_count => parse_clean_f64_bytes(gf(col), line_num, col + 1)?,
+        _ => 0.0,
+    };
+    let pres = match spec.c_pres {
+        Some(col) if col < field_count => {
+            let b = trim_ascii_bytes(gf(col));
+            if b.is_empty() || b == b"." || b.eq_ignore_ascii_case(b"none") {
+                None
+            } else {
+                Some(parse_clean_f64_bytes(b, line_num, col + 1)?)
+            }
+        }
+        _ => None,
+    };
+    let tech = match spec.c_tech {
+        Some(col) if col < field_count => {
+            let b = trim_ascii_bytes(gf(col));
+            if b.is_empty() {
+                None
+            } else {
+                let s = std::str::from_utf8(b).map_err(|e| WindsolarError::ParseError {
+                    line: line_num,
+                    column: Some(col + 1),
+                    message: format!("invalid UTF-8 in technology: {e}"),
+                })?;
+                Some(s.to_string())
+            }
+        }
+        _ => None,
+    };
+    let cap = spec.c_cap.and_then(|col| {
+        if col < field_count {
+            parse_opt_f64_bytes(gf(col))
+        } else {
+            None
+        }
+    });
+    let tilt = spec.c_tilt.and_then(|col| {
+        if col < field_count {
+            parse_opt_f64_bytes(gf(col))
+        } else {
+            None
+        }
+    });
+    let az = spec.c_az.and_then(|col| {
+        if col < field_count {
+            parse_opt_f64_bytes(gf(col))
+        } else {
+            None
+        }
+    });
+    Ok(HourlySiteColumnar {
+        site_id: site_str.to_string(),
+        technology: tech,
+        capacity_mw: cap,
+        tilt_deg: tilt,
+        azimuth_deg: az,
+        latitude_deg: lat,
+        longitude_deg: lon,
+        elevation_m: elev,
+        pressure_pa: pres,
+        year: Vec::with_capacity(8760),
+        day_of_year: Vec::with_capacity(8760),
+        hour_utc: Vec::with_capacity(8760),
+        ghi_w_m2: Vec::with_capacity(8760),
+        temp_air_c: Vec::with_capacity(8760),
+        wind_speed_m_s: Vec::with_capacity(8760),
+        wind_dir_deg: Vec::with_capacity(8760),
+        lmp_usd_mwh: Vec::with_capacity(8760),
+    })
+}
+
+/// Parses one byte-range chunk of an unquoted hourly CSV file.
+/// Returns `Ok(None)` if any line contains quotes so caller seamlessly falls back to RFC 4180 parsing.
+fn parse_hourly_chunk(
+    path: &Path,
+    raw_start: u64,
+    raw_end: u64,
+    is_first: bool,
+    spec: HourlyColSpec,
+) -> Result<Option<Vec<HourlySiteColumnar>>> {
+    use std::io::Seek;
+
+    let mut file = File::open(path)?;
+    let mut pos = if is_first {
+        file.seek(std::io::SeekFrom::Start(raw_start))?
+    } else {
+        file.seek(std::io::SeekFrom::Start(raw_start - 1))?
+    };
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(256);
+
+    if !is_first {
+        let skipped = reader.read_until(b'\n', &mut line_buf)?;
+        pos += skipped as u64;
+        if skipped == 0 || pos >= raw_end {
+            return Ok(Some(Vec::new()));
+        }
+    }
+
+    let mut sites: Vec<HourlySiteColumnar> = Vec::new();
+    let mut site_index: HashMap<String, usize> = HashMap::new();
+    let mut last_site_idx: Option<usize> = None;
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(spec.n_hdr + 2);
+    let mut line_num: usize = 1;
+
+    while pos < raw_end {
+        line_buf.clear();
+        let bytes_read = reader.read_until(b'\n', &mut line_buf)?;
+        if bytes_read == 0 {
+            break;
+        }
+        pos += bytes_read as u64;
+        line_num += 1;
+
+        let mut end = line_buf.len();
+        while end > 0 && (line_buf[end - 1] == b'\n' || line_buf[end - 1] == b'\r') {
+            end -= 1;
+        }
+        if end == 0 {
+            continue;
+        }
+        let raw_line = &line_buf[..end];
+        if raw_line.contains(&b'"') {
+            return Ok(None);
+        }
+
+        split_unquoted_byte_ranges(raw_line, &mut ranges);
+        let field_count = ranges.len();
+        if field_count < spec.min_cols {
+            return Err(WindsolarError::ParseError {
+                line: line_num,
+                column: None,
+                message: format!(
+                    "expected at least {} columns, got {field_count}",
+                    spec.min_cols
+                ),
+            });
+        }
+
+        let (sa, sb) = ranges[spec.c_site];
+        let site_bytes = trim_ascii_bytes(&raw_line[sa..sb]);
+        let s_idx = if let Some(prev) = last_site_idx {
+            if sites[prev].site_id.as_bytes() == site_bytes {
+                prev
+            } else {
+                let site_str =
+                    std::str::from_utf8(site_bytes).map_err(|e| WindsolarError::ParseError {
+                        line: line_num,
+                        column: Some(spec.c_site + 1),
+                        message: format!("invalid UTF-8 in site_id: {e}"),
+                    })?;
+                if let Some(&existing) = site_index.get(site_str) {
+                    last_site_idx = Some(existing);
+                    existing
+                } else {
+                    let col_site = new_columnar_site_from_bytes(
+                        site_bytes, raw_line, &ranges, spec, line_num,
+                    )?;
+                    let new_idx = sites.len();
+                    site_index.insert(col_site.site_id.clone(), new_idx);
+                    sites.push(col_site);
+                    last_site_idx = Some(new_idx);
+                    new_idx
+                }
+            }
+        } else {
+            let col_site =
+                new_columnar_site_from_bytes(site_bytes, raw_line, &ranges, spec, line_num)?;
+            site_index.insert(col_site.site_id.clone(), 0);
+            sites.push(col_site);
+            last_site_idx = Some(0);
+            0
+        };
+
+        let year = match spec.c_year {
+            Some(col) if col < field_count => {
+                let (a, b) = ranges[col];
+                parse_i32_bytes(&raw_line[a..b], line_num, col + 1)?
+            }
+            _ => 2024,
+        };
+        let (da, db) = ranges[spec.c_doy];
+        let doy = parse_u16_bytes(&raw_line[da..db], line_num, spec.c_doy + 1)?;
+        let (ha, hb) = ranges[spec.c_hour];
+        let hour = parse_clean_f64_bytes(&raw_line[ha..hb], line_num, spec.c_hour + 1)?;
+        let (ga, gb) = ranges[spec.c_ghi];
+        let ghi = parse_clean_f64_bytes(&raw_line[ga..gb], line_num, spec.c_ghi + 1)?;
+        let (ta, tb) = ranges[spec.c_temp];
+        let temp = parse_clean_f64_bytes(&raw_line[ta..tb], line_num, spec.c_temp + 1)?;
+        let (wa, wb) = ranges[spec.c_ws];
+        let ws = parse_clean_f64_bytes(&raw_line[wa..wb], line_num, spec.c_ws + 1)?;
+        let wd = match spec.c_wd {
+            Some(col) if col < field_count => {
+                let (a, b) = ranges[col];
+                parse_clean_f64_bytes(&raw_line[a..b], line_num, col + 1)?
+            }
+            _ => 270.0,
+        };
+        let (la, lb) = ranges[spec.c_lmp];
+        let lmp = parse_clean_f64_bytes(&raw_line[la..lb], line_num, spec.c_lmp + 1)?;
+
+        let site = &mut sites[s_idx];
+        site.year.push(year);
+        site.day_of_year.push(doy);
+        site.hour_utc.push(hour);
+        site.ghi_w_m2.push(ghi);
+        site.temp_air_c.push(temp);
+        site.wind_speed_m_s.push(ws);
+        site.wind_dir_deg.push(wd);
+        site.lmp_usd_mwh.push(lmp);
+    }
+
+    Ok(Some(sites))
+}
+
+/// High-throughput streaming loader that groups an hourly site CSV directly into
+/// contiguous columnar arrays per site, using `std::thread::scope` chunked parsing
+/// and bit-exact fast ASCII float parsing for unquoted files >= 4 MiB.
 pub fn load_hourly_sites_columnar(path: &Path) -> Result<Vec<HourlySiteColumnar>> {
+    use std::io::Seek;
+
     let file = File::open(path)?;
+    let file_len = file
+        .metadata()
+        .map(|m| if m.is_file() { m.len() } else { 0 })
+        .unwrap_or(0);
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut line_buf = String::with_capacity(256);
 
@@ -500,6 +954,7 @@ pub fn load_hourly_sites_columnar(path: &Path) -> Result<Vec<HourlySiteColumnar>
             break first;
         }
     };
+    let data_start = reader.stream_position().unwrap_or(0);
 
     let hmap = build_header_map(&header_row);
     let c_site = find_col(&hmap, &["site_id", "station_id"])?;
@@ -537,6 +992,92 @@ pub fn load_hourly_sites_columnar(path: &Path) -> Result<Vec<HourlySiteColumnar>
     .max()
     .unwrap_or(0)
         + 1;
+
+    let spec = HourlyColSpec {
+        c_site,
+        c_year,
+        c_doy,
+        c_hour,
+        c_lat,
+        c_lon,
+        c_elev,
+        c_ghi,
+        c_temp,
+        c_ws,
+        c_wd,
+        c_pres,
+        c_lmp,
+        c_tech,
+        c_cap,
+        c_tilt,
+        c_az,
+        min_cols,
+        n_hdr: header_row.len(),
+    };
+
+    const PARALLEL_MIN_BYTES: u64 = 4 * 1024 * 1024;
+    if file_len > data_start.saturating_add(PARALLEL_MIN_BYTES) {
+        let data_bytes = file_len - data_start;
+        let max_chunks = (data_bytes / (2 * 1024 * 1024)).max(1) as usize;
+        let hw = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        let n_chunks = hw.min(max_chunks).max(1);
+        if n_chunks > 1 {
+            let chunk_outs: Result<Vec<Option<Vec<HourlySiteColumnar>>>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(n_chunks);
+                    for t in 0..n_chunks {
+                        let rs = data_start + (data_bytes * (t as u64)) / (n_chunks as u64);
+                        let re = data_start + (data_bytes * ((t + 1) as u64)) / (n_chunks as u64);
+                        handles.push(
+                            scope.spawn(move || parse_hourly_chunk(path, rs, re, t == 0, spec)),
+                        );
+                    }
+                    let mut collected = Vec::with_capacity(handles.len());
+                    for h in handles {
+                        let res = h.join().map_err(|_| {
+                            WindsolarError::IoError("CSV parser worker thread panicked".to_string())
+                        })??;
+                        collected.push(res);
+                    }
+                    Ok(collected)
+                });
+
+            let maybe_chunks = chunk_outs?;
+            if let Some(all_chunks) = maybe_chunks.into_iter().collect::<Option<Vec<_>>>() {
+                let mut merged: Vec<HourlySiteColumnar> = Vec::new();
+                let mut site_index: HashMap<String, usize> = HashMap::new();
+                for chunk_sites in all_chunks {
+                    for site in chunk_sites {
+                        if let Some(&existing) = site_index.get(&site.site_id) {
+                            let dst = &mut merged[existing];
+                            dst.year.extend_from_slice(&site.year);
+                            dst.day_of_year.extend_from_slice(&site.day_of_year);
+                            dst.hour_utc.extend_from_slice(&site.hour_utc);
+                            dst.ghi_w_m2.extend_from_slice(&site.ghi_w_m2);
+                            dst.temp_air_c.extend_from_slice(&site.temp_air_c);
+                            dst.wind_speed_m_s.extend_from_slice(&site.wind_speed_m_s);
+                            dst.wind_dir_deg.extend_from_slice(&site.wind_dir_deg);
+                            dst.lmp_usd_mwh.extend_from_slice(&site.lmp_usd_mwh);
+                        } else {
+                            let idx = merged.len();
+                            site_index.insert(site.site_id.clone(), idx);
+                            merged.push(site);
+                        }
+                    }
+                }
+                if merged.is_empty() {
+                    return Err(WindsolarError::EmptySeries {
+                        context: "io::load_hourly_sites_columnar",
+                    });
+                }
+                return Ok(merged);
+            }
+            // Quote encountered inside a chunk: fall back to single-threaded RFC 4180 parsing.
+            reader.seek(std::io::SeekFrom::Start(data_start))?;
+        }
+    }
 
     let mut sites: Vec<HourlySiteColumnar> = Vec::new();
     let mut site_index: HashMap<String, usize> = HashMap::new();
